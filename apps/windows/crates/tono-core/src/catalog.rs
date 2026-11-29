@@ -1616,25 +1616,31 @@ mod tests {
             client_uuid: "11111111-2222-4333-8444-555555555555".into(),
             exit_base_names: vec!["Los Angeles · Mesa".into()],
         };
-        let mut newline_id = CatalogRouting::default();
-        newline_id.home_tunnel = Some(CatalogHomeTunnel {
-            home_exit_id: "he\n1".into(),
-            ..valid_tunnel.clone()
-        });
+        let newline_id = CatalogRouting {
+            home_tunnel: Some(CatalogHomeTunnel {
+                home_exit_id: "he\n1".into(),
+                ..valid_tunnel.clone()
+            }),
+            ..Default::default()
+        };
         assert_eq!(routing_digest_v2(Some(&newline_id)), Err(CatalogError::InvalidResponse));
 
-        let mut sep_uuid = CatalogRouting::default();
-        sep_uuid.home_tunnel = Some(CatalogHomeTunnel {
-            client_uuid: "1111\u{001f}2222".into(),
-            ..valid_tunnel.clone()
-        });
+        let sep_uuid = CatalogRouting {
+            home_tunnel: Some(CatalogHomeTunnel {
+                client_uuid: "1111\u{001f}2222".into(),
+                ..valid_tunnel.clone()
+            }),
+            ..Default::default()
+        };
         assert_eq!(routing_digest_v2(Some(&sep_uuid)), Err(CatalogError::InvalidResponse));
 
-        let mut comma_base = CatalogRouting::default();
-        comma_base.home_tunnel = Some(CatalogHomeTunnel {
-            exit_base_names: vec!["Los Angeles, Mesa".into()],
-            ..valid_tunnel.clone()
-        });
+        let comma_base = CatalogRouting {
+            home_tunnel: Some(CatalogHomeTunnel {
+                exit_base_names: vec!["Los Angeles, Mesa".into()],
+                ..valid_tunnel.clone()
+            }),
+            ..Default::default()
+        };
         assert_eq!(routing_digest_v2(Some(&comma_base)), Err(CatalogError::InvalidResponse));
 
         let tunnel_routing = CatalogRouting {

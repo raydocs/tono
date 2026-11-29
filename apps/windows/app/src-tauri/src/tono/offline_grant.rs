@@ -776,11 +776,9 @@ mod tests {
         let mut inner = relaunch.lock().await;
         inner.credentials.set_local(CredentialKey::RefreshToken, "session-v2").unwrap();
         crate::tono::catalog_sync::seed_from_cache(&mut inner);
-        assert!(
-            matches!(
-                inner.offline.admit(Some("session-v2"), &inner.catalog_tracker, !inner.nodes.is_empty()),
-                OfflineAdmission::Granted { .. }
-            ),
+        assert_eq!(
+            inner.offline.admit(Some("session-v2"), &inner.catalog_tracker, !inner.nodes.is_empty()),
+            OfflineAdmission::Admitted,
             "verified v2 routing digest must admit offline"
         );
         drop(inner);

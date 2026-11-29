@@ -254,9 +254,10 @@ pub(crate) fn residential_routing_changed(
     next_routing: Option<&tono_core::CatalogRouting>,
     next_nodes: &[ValidatedNode],
 ) -> bool {
-    let previous_tunnel = previous_routing.and_then(|routing| routing.home_tunnel.as_ref());
-    let next_tunnel = next_routing.and_then(|routing| routing.home_tunnel.as_ref());
-    let tunnel_nodes = |tunnel: Option<&tono_core::CatalogHomeTunnel>, nodes: &[ValidatedNode]| {
+    fn tunnel_nodes<'a>(
+        tunnel: Option<&tono_core::CatalogHomeTunnel>,
+        nodes: &'a [ValidatedNode],
+    ) -> Option<Vec<Option<&'a ValidatedNode>>> {
         tunnel.map(|tunnel| {
             tunnel
                 .exit_base_names
@@ -266,9 +267,11 @@ pub(crate) fn residential_routing_changed(
                         .iter()
                         .find(|node| !node.is_hysteria2() && node.name == *base)
                 })
-                .collect::<Vec<_>>()
+                .collect()
         })
-    };
+    }
+    let previous_tunnel = previous_routing.and_then(|routing| routing.home_tunnel.as_ref());
+    let next_tunnel = next_routing.and_then(|routing| routing.home_tunnel.as_ref());
     let previous_home = previous_routing.and_then(|routing| routing.home_proxy.as_deref());
     let next_home = next_routing.and_then(|routing| routing.home_proxy.as_deref());
     previous_tunnel != next_tunnel

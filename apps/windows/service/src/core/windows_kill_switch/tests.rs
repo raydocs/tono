@@ -6288,7 +6288,8 @@ async fn strict_start_admits_paired_home_tunnel_and_deduplicates_vless_endpoints
         core_path: "/opt/tono/sing-box".to_owned(),
         remote_providers: Vec::new(),
     };
-    let contract = admit_strict_start(&bundle, "session-token", true)
+    let token = "aa".repeat(32);
+    let contract = admit_strict_start(&bundle, &token, true)
         .await?
         .expect("strict runtime returns contract");
     assert_eq!(
