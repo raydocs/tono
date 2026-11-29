@@ -38,6 +38,9 @@ pub async fn selected_node_vanished(state: Arc<TonoState>, app: AppHandle, expec
                 }
                 // A non-strict catalog teardown also releases any late connection commit.
                 inner.invalidate_connection(releases);
+                if !releases {
+                    inner.pending_core_stop_reconciliation = true;
+                }
                 // Withdraw Connected before IPC so a new choice cannot hot-switch a
                 // runtime being stopped. A retry must enter normal guarded startup.
                 if inner.fsm.status().is_connected {
@@ -47,7 +50,9 @@ pub async fn selected_node_vanished(state: Arc<TonoState>, app: AppHandle, expec
                     // could clear it while the Service still blocks traffic.
                     inner.fsm.initial_release_failed();
                 }
-                commands::emit_status(&app, &commands::status_of(&inner));
+                if releases {
+                    commands::emit_status(&app, &commands::status_of(&inner));
+                }
                 // R2-F2: a strict hold or failed release can idle in Protected Offline;
                 // keep its Service-truth poll until release is proved.
                 super::monitor::ensure_protection_resync_locked(&mut inner, || {
@@ -73,11 +78,17 @@ pub async fn selected_node_vanished(state: Arc<TonoState>, app: AppHandle, expec
                 }
             } else {
                 logging!(warn, Type::Service, "Tono: 选中节点从新目录中消失，停止核心但保持严格封锁");
-                // Stop(false) restricts WFP under the Service lifecycle lock. Keep exclusive
-                // ownership through bookkeeping even if the account-scoped caller is aborted.
-                if let Err(error) = service::tono_stop_core(false).await {
-                    logging!(warn, Type::Service, "Tono: catalog teardown requires reconciliation: {error:#}");
-                }
+                // Stop(false) restricts WFP under the Service lifecycle lock. Reconcile
+                // Core stop with a retry/snapshot check and retain pending reconciliation
+                // for the protection resync loop if confirmation fails.
+                reconcile_three_tier_core_stop_with(
+                    &state,
+                    generation,
+                    || service::tono_stop_core(false),
+                    service::tono_service_status_snapshot,
+                    Duration::from_millis(500),
+                )
+                .await;
             }
 
             let mut inner = state.lock().await;
@@ -1045,5 +1056,34 @@ mod convergence_tests {
         .await;
         assert!(!settled);
         assert!(state.lock().await.pending_core_stop_reconciliation);
+
+        // 5) Strict selected_node_vanished flow (`invalidate_connection(false)` followed by
+        // setting `pending_core_stop_reconciliation = true`) retains reconciliation on failure.
+        let vanish_gen = {
+            let mut inner = state.lock().await;
+            inner.pending_core_stop_reconciliation = false;
+            inner.invalidate_connection(false);
+            inner.pending_core_stop_reconciliation = true;
+            inner.fsm.tunnel_died();
+            inner.connect_generation
+        };
+        let vanish_settled = reconcile_three_tier_core_stop_with(
+            &state,
+            vanish_gen,
+            || async { anyhow::bail!("stop ipc unreachable") },
+            || async {
+                let mut active = stopped_snapshot_for_switch_test();
+                active.is_active = true;
+                active.core_pid = Some(1001);
+                Ok(active)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(!vanish_settled);
+        let inner = state.lock().await;
+        assert!(inner.pending_core_stop_reconciliation);
+        assert!(inner.fsm.status().is_protection_blocked);
+        assert!(!inner.fsm.status().is_connected);
     }
 }

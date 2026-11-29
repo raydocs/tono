@@ -1699,7 +1699,7 @@ extension AppState {
         self.connectingCatalogBaseline = nil
         if managedCatalogReloadPending {
             applyManagedCatalogToRuntime()
-            guard isConnected else { return true }
+            guard isConnected else { return false }
         }
         let port = config.externalController.split(separator: ":").last.flatMap { Int($0) } ?? 9090
 

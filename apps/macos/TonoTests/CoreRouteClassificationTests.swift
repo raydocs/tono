@@ -805,6 +805,14 @@ final class CoreRouteClassificationTests: XCTestCase {
         )
         XCTAssertEqual(
             LocalTrafficAudit.routeClassification(
+                conn(chains: ["tono-home-mesa"]),
+                residentialContext: selectorContext
+            ),
+            "PROXIED",
+            "case-variant cloud node name must not satisfy Tono-Home- residential prefix"
+        )
+        XCTAssertEqual(
+            LocalTrafficAudit.routeClassification(
                 conn(chains: ["Wrong-Terminal", "Tono-Home-US-1"]),
                 residentialContext: selectorContext
             ),

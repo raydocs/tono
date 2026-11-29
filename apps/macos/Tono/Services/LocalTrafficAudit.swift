@@ -406,16 +406,8 @@ nonisolated final class LocalTrafficAudit: @unchecked Sendable {
         return assistantDirectFirstMember
     }
 
-    /// The direct-first group in this route decision that is no longer on its
-    /// direct member, if any.
-    ///
-    /// Mihomo writes the selection as `using <group>[<proxy>]` where the
-    /// bracket holds the *leaf* proxy, not the intermediate group — a failed
-    /// over `Tono-China-App` reads `Tono-China-App[US-VLESS-Reality]`, never
-    /// `[Tono-Exit]`. So the test is "not the member it should be on", which
-    /// needs no knowledge of which exit node happens to be selected.
     /// Matches an observed terminal against the admitted residential terminal,
-    /// recognizing individual `Tono-Home-<Base>` outbounds when the runtime admits
+    /// recognizing exact `Tono-Home-<Base>` outbounds when the runtime admits
     /// the `Tono-Home-Residential` selector.
     static func matchesAdmittedResidentialTerminal(
         _ observed: String,
@@ -425,17 +417,19 @@ nonisolated final class LocalTrafficAudit: @unchecked Sendable {
         let lhs = caseInsensitive ? observed.uppercased() : observed
         let rhs = caseInsensitive ? admitted.uppercased() : admitted
         if lhs == rhs { return true }
-        let residential = caseInsensitive
-            ? ConfigPipeline.homeResidentialProxyName.uppercased()
-            : ConfigPipeline.homeResidentialProxyName
-        let prefix = caseInsensitive
-            ? ConfigPipeline.homeTunnelOutboundPrefix.uppercased()
-            : ConfigPipeline.homeTunnelOutboundPrefix
-        return rhs == residential
-            && lhs.hasPrefix(prefix)
-            && lhs.count > prefix.count
+        return admitted == ConfigPipeline.homeResidentialProxyName
+            && observed.hasPrefix(ConfigPipeline.homeTunnelOutboundPrefix)
+            && observed.count > ConfigPipeline.homeTunnelOutboundPrefix.count
     }
 
+    /// The direct-first group in this route decision that is no longer on its
+    /// direct member, if any.
+    ///
+    /// Mihomo writes the selection as `using <group>[<proxy>]` where the
+    /// bracket holds the *leaf* proxy, not the intermediate group — a failed
+    /// over `Tono-China-App` reads `Tono-China-App[US-VLESS-Reality]`, never
+    /// `[Tono-Exit]`. So the test is "not the member it should be on", which
+    /// needs no knowledge of which exit node happens to be selected.
     static func managedDirectGroupThatFellBack(_ message: String) -> String? {
         guard let using = message.range(of: " using ", options: .backwards),
               message[message.startIndex..<using.lowerBound].contains(" match ")

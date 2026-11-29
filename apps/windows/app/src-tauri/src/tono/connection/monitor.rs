@@ -694,14 +694,6 @@ pub(crate) async fn ensure_protection_resync(state: &Arc<TonoState>, app: &AppHa
     ensure_protection_resync_locked(&mut inner, || spawn_protection_resync(state, app));
 }
 
-/// The bounded Service-truth poll for idle Protected Offline (R2-F2). Every tick reads the
-/// Service's own kill-switch verdict and folds it through the same
-/// `apply_service_kill_switch` the cancelled-quit resync uses. Convergence is strictly
-/// Service-proven — `wanted=false` is the only reading that releases the UI, and an
-/// unanswered Service changes nothing — so this can never loosen protection; it only stops
-/// the UI from claiming a barrier the Service already retired. Exits when the state is left;
-/// a generation move during an in-flight read defers to the next tick instead of folding
-/// stale evidence.
 pub(super) fn snapshot_proves_core_stopped(
     snapshot: &tono_service_protocol::ServiceStatusSnapshot,
 ) -> bool {
@@ -711,6 +703,14 @@ pub(super) fn snapshot_proves_core_stopped(
         && !snapshot.desired_core_should_be_running
 }
 
+/// The bounded Service-truth poll for idle Protected Offline (R2-F2). Every tick reads the
+/// Service's own kill-switch verdict and folds it through the same
+/// `apply_service_kill_switch` the cancelled-quit resync uses. Convergence is strictly
+/// Service-proven — `wanted=false` is the only reading that releases the UI, and an
+/// unanswered Service changes nothing — so this can never loosen protection; it only stops
+/// the UI from claiming a barrier the Service already retired. Exits when the state is left;
+/// a generation move during an in-flight read defers to the next tick instead of folding
+/// stale evidence.
 async fn protection_resync_loop(state: Arc<TonoState>, app: AppHandle) {
     let mut interval = tokio::time::interval(PROTECTION_RESYNC_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

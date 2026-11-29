@@ -239,6 +239,9 @@ nonisolated struct ProxyNode: Identifiable, Codable, Hashable, Sendable {
             && uuid == other.uuid
             && password == other.password
             && sni == other.sni
+            && tls == other.tls
+            && skipCertVerify == other.skipCertVerify
+            && clientFingerprint == other.clientFingerprint
             && realityPublicKey == other.realityPublicKey
             && realityShortId == other.realityShortId
             && tlsFingerprint == other.tlsFingerprint
