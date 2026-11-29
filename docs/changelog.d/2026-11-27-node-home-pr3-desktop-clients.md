@@ -17,6 +17,8 @@
     - **P3**：在 macOS `LocalTrafficAudit+Research` 与 `managedDirectGroupThatFellBack` 同步将 `"Tono-Home-<Base>"`（在 `Tono-Home-Residential` 下）识别为 `RESIDENTIAL`；在 Windows `switch.rs` / `tono.ts` / `locales` 为 Strict 路由变更补全告警日志、`catalogRoutingChanged` 审计事件及前端报错文案；澄清本日志条目中 Stable `"Tono-Claude-Home"` 桥接仅限 macOS，Windows 直接路由至 `"Tono-Home-Residential"`。
   - 修复 R4 双模型审查发现的问题：
     - 在 Windows `switch::selected_node_vanished` 严格模式分支同样纳入 `pending_core_stop_reconciliation` 与 `reconcile_three_tier_core_stop_with` 停核对账；在 macOS `ProxyNode.liveSessionIdentity` 补充 `clientFingerprint` / `tls` / `skipCertVerify` 比较；在 macOS `onCoreStarted` 遇严格重载断开时返回 `false`；将 `LocalTrafficAudit.matchesAdmittedResidentialTerminal` 收紧为大小写敏感匹配 `Tono-Home-` 前缀并归位 `LocalTrafficAudit.swift` 与 `monitor.rs` 注释位置。
+  - 修复 R5 双模型审查发现的问题：
+    - 在 Windows `commands::status_of`、`switch::reconcile_three_tier_core_stop_with` 与 `monitor::protection_resync_loop`（`fold_pending_core_stop_kill_switch`）于严格模式旧核心停核尚未确认（`pending_core_stop_reconciliation == true`）期间撤回实态 `kill_switch` 证明并暂缓 `ProtectedOffline` 审计，避免前端/托盘在旧核心仍运行时误报“已断网保护”；提取 `selected_node_vanished_with` 与 `teardown_three_tier_for_catalog_routing_change_with` 并补充直调路径回归测试。
 - 新增/优化：
   1. **`routingSha256` v2 与能力协商（`X-Tono-Accept: hy2, node-home`）**：
      - 在 macOS（`AppState+Catalog.swift`）与 Windows（`tono-core/src/catalog.rs`）实现与 `tooling/scripts/tests/fixtures/routing-digest-v2-vectors.json` 一致的 `v2` 规范化 preimage、URL-safe Base64 SHA-256 摘要及控制字符/逗号/必填摘要/版本 Fail-Closed 校验，并将 `offline_grant.rs`、`AccountSession+Auth` 与 `ManagedCatalogProcessor` 接入双版本摘要验证；
