@@ -423,11 +423,15 @@ final class ResidentialRoutingAdmissionTests: XCTestCase {
         XCTAssertFalse(app.managedCatalogReloadPending)
 
         // Baseline captured at Core config build ignores unrelated cities even when stale pending was set.
-        let r3Exits = AppState.homeTunnelExits(for: app.managedCatalogRouting?.homeTunnel, in: [mesa, tokyo])
+        let installedNodes = app.proxyRegions
+            .filter { $0.id != "custom" }
+            .flatMap(\.nodes)
+        let installedMesa = try XCTUnwrap(app.selectedExitNode())
+        let r3Exits = AppState.homeTunnelExits(for: app.managedCatalogRouting?.homeTunnel, in: installedNodes)
         app.connectingCatalogBaseline = AppState.CatalogRuntimeBaseline(
-            selectedNodeName: mesa.name,
-            selectedNode: mesa,
-            homeNode: mesa,
+            selectedNodeName: installedMesa.name,
+            selectedNode: installedMesa,
+            homeNode: installedMesa,
             homeTunnel: app.managedCatalogRouting?.homeTunnel,
             homeTunnelExits: r3Exits,
             routingToken: app.managedCatalogRoutingToken
