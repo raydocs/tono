@@ -307,10 +307,10 @@ extension AppState {
                     return previousHomeTunnel != nil || validatedRouting?.homeTunnel != nil
                 }
                 let prevExits = prevT.exitBaseNames.compactMap { base in
-                    previousCloudNodes.first { $0.type == .vless && $0.name == base }
+                    previousCloudNodes.first { $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8) }
                 }
                 let nextExits = nextT.exitBaseNames.compactMap { base in
-                    nodes.first { $0.type == .vless && $0.name == base }
+                    nodes.first { $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8) }
                 }
                 guard prevExits.count == nextExits.count else { return true }
                 return zip(prevExits, nextExits).contains { !$0.0.liveSessionIdentity(matches: $0.1) }
@@ -626,6 +626,22 @@ extension AppState {
     /// forever is its own outage.
     func applyManagedCatalogToRuntime() {
         guard isConnected else { return }
+        if strictRoutingSessionActive {
+            catalogApplyDeferralCount = 0
+            managedCatalogReloadPending = false
+            autoConnectRequested = false
+            protectedReconnectPausedForUserAction = true
+            protectedReconnectPauseLiftsOnNetworkChange = false
+            connectionCoordinator.cancelReconnectTasks()
+            isProtectedReconnectScheduled = false
+            protectedReconnectNextAttemptAt = nil
+            disconnect(releaseKillSwitch: false)
+            isProtectionBlocked = true
+            errorMessage = String(
+                localized: "Your routing configuration changed. Strict mode is still blocking traffic. Click Restore internet before reconnecting."
+            )
+            return
+        }
         if hasInFlightProxiedStream,
            catalogApplyDeferralCount < Self.catalogApplyMaximumDeferrals {
             catalogApplyDeferralCount += 1

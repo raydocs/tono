@@ -1411,11 +1411,23 @@ final class SingBoxConfigTests: XCTestCase {
         mismatchedHomeUuidDoc["outbounds"] = mismatchedOutbounds
         XCTAssertFalse(ThreeTierRoutingContract.admits(mismatchedHomeUuidDoc))
 
-        // Disabled TLS / missing Reality on both base & home outbounds.
+        // Disabled TLS / missing Reality / invalid key or short_id on both base & home outbounds.
         let tlsMutations: [(inout [String: Any]) -> Void] = [
             { $0["enabled"] = false },
             { $0.removeValue(forKey: "reality") },
-            { $0["utls"] = ["enabled": false, "fingerprint": "chrome"] },
+            { $0["utls"] = ["enabled": false, "fingerprint": "chrome"] as [String: Any] },
+            {
+                if var reality = $0["reality"] as? [String: Any] {
+                    reality["public_key"] = "key"
+                    $0["reality"] = reality
+                }
+            },
+            {
+                if var reality = $0["reality"] as? [String: Any] {
+                    reality["short_id"] = "abc"
+                    $0["reality"] = reality
+                }
+            },
         ]
         for mutateTLS in tlsMutations {
             var badTlsDoc = threeTierDoc
@@ -1429,6 +1441,52 @@ final class SingBoxConfigTests: XCTestCase {
             }
             badTlsDoc["outbounds"] = badTlsOutbounds
             XCTAssertFalse(ThreeTierRoutingContract.admits(badTlsDoc))
+        }
+
+        // Unhyphenated 32-hex cloud UUID aliasing hUuid on another outbound must be rejected.
+        var unhyphenatedCloudUuidDoc = threeTierDoc
+        var unhyphenatedOutbounds = try XCTUnwrap(unhyphenatedCloudUuidDoc["outbounds"] as? [[String: Any]])
+        if let idx = unhyphenatedOutbounds.firstIndex(where: { $0["tag"] as? String == "Fixture Beta" }) {
+            unhyphenatedOutbounds[idx]["uuid"] = clientUuid.replacingOccurrences(of: "-", with: "")
+        }
+        unhyphenatedCloudUuidDoc["outbounds"] = unhyphenatedOutbounds
+        XCTAssertFalse(ThreeTierRoutingContract.admits(unhyphenatedCloudUuidDoc))
+
+        // NSNumber(value: 1) sneaking past NSDictionary equality on homeTls must be rejected.
+        var numericBoolDoc = threeTierDoc
+        var numericBoolOutbounds = try XCTUnwrap(numericBoolDoc["outbounds"] as? [[String: Any]])
+        if let idx = numericBoolOutbounds.firstIndex(where: { $0["tag"] as? String == "Tono-Home-Fixture Beta" }),
+           var homeTls = numericBoolOutbounds[idx]["tls"] as? [String: Any] {
+            homeTls["enabled"] = NSNumber(value: 1)
+            numericBoolOutbounds[idx]["tls"] = homeTls
+        }
+        numericBoolDoc["outbounds"] = numericBoolOutbounds
+        XCTAssertFalse(ThreeTierRoutingContract.admits(numericBoolDoc))
+
+        // Compile-time check rejects clientUuid colliding with a filtered/unavailable VLESS node.
+        var nodesWithFiltered = try nodes()
+        if let alphaIdx = nodesWithFiltered.firstIndex(where: { $0.name == "Fixture Alpha" }) {
+            nodesWithFiltered[alphaIdx].clientFingerprint = "firefox"
+            nodesWithFiltered[alphaIdx].uuid = clientUuid
+        }
+        let filteredCollisionOverlay = ConfigPipeline.OverlayConfig(
+            mixedPort: 29190,
+            externalController: "127.0.0.1:29191",
+            secret: secret,
+            tunEnabled: true,
+            selectedNodeName: "Fixture Beta",
+            claudeHomeTunnel: TonoExitCatalogHomeTunnel(
+                homeExitId: "exit-beta",
+                clientUuid: clientUuid,
+                exitBaseNames: ["Fixture Beta"]
+            )
+        )
+        XCTAssertThrowsError(try ConfigPipeline.buildSingBoxRuntime(
+            overlay: filteredCollisionOverlay,
+            nodes: nodesWithFiltered,
+            directPlan: nil
+        )) {
+            XCTAssertEqual($0 as? ConfigPipeline.SingBoxError, .unsupportedHomeRoute)
         }
 
         // Lone non-selector/non-socks outbound named Tono-Home-Residential must be rejected in Stable.

@@ -211,15 +211,21 @@ fn is_hyphenated_uuid(value: &str) -> bool {
 }
 
 fn valid_reality_tls(tls: &Value) -> bool {
+    use base64::Engine as _;
+
     let Some(obj) = tls.as_object() else {
+        return false;
+    };
+    let Some(server_name) = obj.get("server_name").and_then(Value::as_str) else {
         return false;
     };
     if obj.len() != 4
         || obj.get("enabled").and_then(Value::as_bool) != Some(true)
-        || obj
-            .get("server_name")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+        || server_name.is_empty()
+        || server_name.len() > 253
+        || server_name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7F || b.is_ascii_whitespace())
     {
         return false;
     }
@@ -235,16 +241,25 @@ fn valid_reality_tls(tls: &Value) -> bool {
     let Some(reality) = obj.get("reality").and_then(Value::as_object) else {
         return false;
     };
+    let Some(pk) = reality.get("public_key").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(sid) = reality.get("short_id").and_then(Value::as_str) else {
+        return false;
+    };
     reality.len() == 3
         && reality.get("enabled").and_then(Value::as_bool) == Some(true)
-        && reality
-            .get("public_key")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.is_empty())
-        && reality
-            .get("short_id")
-            .and_then(Value::as_str)
-            .is_some_and(|v| !v.is_empty())
+        && pk.len() == 43
+        && pk
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(pk)
+            .is_ok_and(|raw| raw.len() == 32)
+        && !sid.is_empty()
+        && sid.len() <= 16
+        && sid.len().is_multiple_of(2)
+        && sid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Admit node-side residential `"Tono-Home-Residential"` `selector` + paired
@@ -356,7 +371,10 @@ pub fn admit_home_tunnel_outbounds(
         if tag.starts_with(HOME_TUNNEL_OUTBOUND_PREFIX) {
             continue;
         }
-        let uuid = outbound["uuid"].as_str().filter(|u| !u.is_empty()).ok_or_else(fail)?;
+        let uuid = outbound["uuid"]
+            .as_str()
+            .filter(|u| is_hyphenated_uuid(u))
+            .ok_or_else(fail)?;
         cloud_vless_uuids.insert(uuid.to_ascii_lowercase());
     }
     let mut expected_home_uuid: Option<String> = None;
@@ -793,11 +811,26 @@ mod tests {
         multi_home[3]["outbounds"] = json!(["Tono-Home-Exit One", "Tono-Home-Exit Two"]);
         assert!(admit_home_tunnel_outbounds(&multi_home, true).is_err());
 
-        // Disabled TLS / missing or disabled Reality / disabled uTLS on both sides is forbidden.
+        // Disabled TLS / missing or disabled Reality / disabled uTLS / bad key or short_id on both sides is forbidden.
         let mut disabled_tls = valid.clone();
         disabled_tls[0]["tls"]["enabled"] = json!(false);
         disabled_tls[2]["tls"]["enabled"] = json!(false);
         assert!(admit_home_tunnel_outbounds(&disabled_tls, true).is_err());
+
+        let mut placeholder_pk = valid.clone();
+        placeholder_pk[0]["tls"]["reality"]["public_key"] = json!("key");
+        placeholder_pk[2]["tls"]["reality"]["public_key"] = json!("key");
+        assert!(admit_home_tunnel_outbounds(&placeholder_pk, true).is_err());
+
+        let mut odd_short_id = valid.clone();
+        odd_short_id[0]["tls"]["reality"]["short_id"] = json!("abc");
+        odd_short_id[2]["tls"]["reality"]["short_id"] = json!("abc");
+        assert!(admit_home_tunnel_outbounds(&odd_short_id, true).is_err());
+
+        // Unhyphenated 32-hex cloud UUID aliasing h: UUID is forbidden.
+        let mut unhyphenated_cloud = valid.clone();
+        unhyphenated_cloud[0]["uuid"] = json!("bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb");
+        assert!(admit_home_tunnel_outbounds(&unhyphenated_cloud, true).is_err());
 
         let mut missing_reality = valid.clone();
         missing_reality[0]["tls"].as_object_mut().unwrap().remove("reality");

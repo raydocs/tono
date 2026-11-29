@@ -92,10 +92,13 @@ nonisolated extension ConfigPipeline {
         var seen: Set<[UInt8]> = []
         for base in tunnel.exitBaseNames {
             guard !base.isEmpty, base.count <= 200,
+                  "\(homeTunnelOutboundPrefix)\(base)" != homeResidentialProxyName,
                   !base.unicodeScalars.contains(where: {
                       $0.value < 0x20 || $0.value == 0x7F || $0.value == 0x2C
                   }),
-                  let exitNode = nodes.first(where: { $0.type == .vless && $0.name == base }),
+                  let exitNode = nodes.first(where: {
+                      $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8)
+                  }),
                   exitNode.uuid?.lowercased() != uuid.lowercased() else {
                 return nil
             }
@@ -118,10 +121,12 @@ nonisolated extension ConfigPipeline {
         let selectedBase = ProxyNode.catalogBaseName(for: selectedNodeName)
         var firstVless: ProxyNode?
         for base in tunnel.exitBaseNames {
-            guard let candidate = nodes.first(where: { $0.type == .vless && $0.name == base }) else {
+            guard let candidate = nodes.first(where: {
+                $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8)
+            }) else {
                 continue
             }
-            if candidate.name == selectedBase {
+            if candidate.name.utf8.elementsEqual(selectedBase.utf8) {
                 return candidate
             }
             if firstVless == nil {

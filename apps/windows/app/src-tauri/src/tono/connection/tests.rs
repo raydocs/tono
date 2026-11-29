@@ -3295,19 +3295,26 @@ fn hot_switch_requires_cold_when_sing_box_endpoint_ips_change() {
     let h = ProxyEndpoint { ip: "203.0.113.9".into(), port: 443, protocol: ProxyProtocol::Tcp };
     let a_alt_port = ProxyEndpoint { ip: "198.51.100.1".into(), port: 8443, protocol: ProxyProtocol::Tcp };
 
+    let live_a_h: BTreeSet<String> = ["198.51.100.1".into(), "203.0.113.9".into()].into_iter().collect();
     assert!(hot_switch_requires_cold_for_tun_exclusions(
         true,
-        &[a.clone(), h.clone()],
+        &live_a_h,
         &[b.clone(), h.clone()],
+    ));
+    // Uncaptured/empty live exclusions fail closed to cold switch under sing-box.
+    assert!(hot_switch_requires_cold_for_tun_exclusions(
+        true,
+        &BTreeSet::new(),
+        &[a.clone(), h.clone()],
     ));
     assert!(!hot_switch_requires_cold_for_tun_exclusions(
         true,
-        &[a.clone(), h.clone()],
+        &live_a_h,
         &[h.clone(), a_alt_port],
     ));
     assert!(!hot_switch_requires_cold_for_tun_exclusions(
         false,
-        &[a, h.clone()],
+        &live_a_h,
         &[b, h],
     ));
 }

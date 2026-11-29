@@ -533,7 +533,7 @@ mod tests {
             {"type":"vless","tag":"Fixture Alpha","server":"203.0.113.7","server_port":443,
              "uuid":"00000000-0000-4000-8000-000000000000",
              "tls":{"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
-                    "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}},
+                    "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}},
             {"type":"selector","tag":"Tono-Exit","outbounds":["Fixture Alpha"],"default":"Fixture Alpha"}
         ]);
         runtime
@@ -749,7 +749,7 @@ mod tests {
                     "uuid": "11111111-1111-4111-8111-111111111111",
                     "network": "tcp",
                     "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
-                            "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}
+                            "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}
                 }),
                 json!({
                     "type": "selector",
@@ -821,7 +821,7 @@ mod tests {
             "uuid": "11111111-1111-4111-8111-111111111111",
             "network": "tcp",
             "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
-                    "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}
+                    "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}
         }));
         assert!(admit_owned_runtime(&rogue_stable.to_string()).is_err());
     }

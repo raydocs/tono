@@ -571,4 +571,98 @@ final class StrictRuntimeFixesTests: XCTestCase {
         XCTAssertTrue(AppState.isStrictRuntimeImmutableError(err))
         XCTAssertTrue(AppState.failureRequiresUserAction(err))
     }
+
+    func testStrictCatalogRoutingRotationStopsCoreWithStrictProtectionHeld() async throws {
+        let storage = ConfigStorage.shared
+        let savedFiles = ["regions.json", "rules.json", "config.json"].map { name in
+            let url = storage.appSupportDirectory.appendingPathComponent(name)
+            return (url, try? Data(contentsOf: url))
+        }
+        let defaults = AppProfile.defaults
+        let savedSession = defaults.object(forKey: SettingsKey.routingSession)
+        let savedStrict = defaults.object(forKey: "strictRoutingSessionIntent")
+        let savedSelection = defaults.object(forKey: SettingsKey.selectedProxyTargetName)
+        let savedArmed = KillSwitchService.isArmed
+        defer {
+            KillSwitchService.isArmed = savedArmed
+            defaults.set(savedSession, forKey: SettingsKey.routingSession)
+            defaults.set(savedStrict, forKey: "strictRoutingSessionIntent")
+            defaults.set(savedSelection, forKey: SettingsKey.selectedProxyTargetName)
+            for (url, data) in savedFiles {
+                if let data { try? storage.writeSensitive(data, to: url) }
+                else { try? FileManager.default.removeItem(at: url) }
+            }
+            ManagedExitCatalogOwnership.purge()
+        }
+
+        let owner = "strict-rotation-owner"
+        ManagedExitCatalogOwnership.adopt(owner)
+        KillSwitchService.isArmed = true
+        defaults.set(true, forKey: "strictRoutingSessionIntent")
+
+        let app = AppState()
+        var stopCoreCalls = 0
+        var runtime = stubbedNetworkProtection()
+        runtime.stopCore = { core in
+            stopCoreCalls += 1
+            core.isRunning = false
+            return true
+        }
+        runtime.disarm = { XCTFail("Strict routing rotation must never disarm Kill Switch") }
+        runtime.releaseAfterFailure = { XCTFail("Strict routing rotation must never fail-open release") }
+        app.networkProtection = runtime
+        try app.coreRuntime.captureRoutingMode("three-tier", physicalInterface: "en0")
+
+        let exitNode = Fixture.realityNode(name: "Los Angeles · Mesa", id: "la-mesa", server: "203.0.114.8")
+        let yaml = try ConfigPipeline.ownedNodeYAML(exitNode)
+        let yamlDoc = "proxies:\n" + yaml
+        let yamlSha = Data(SHA256.hash(data: Data(yamlDoc.utf8))).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+        func v2Cache(revision: Int, clientUuid: String) throws -> ManagedExitCatalogCache {
+            let routing = TonoExitCatalogRouting(
+                homeTunnel: .init(
+                    homeExitId: "he-mesa",
+                    clientUuid: clientUuid,
+                    exitBaseNames: [exitNode.name]
+                )
+            )
+            return ManagedExitCatalogCache(
+                revision: revision,
+                yaml: yamlDoc,
+                sha256: yamlSha,
+                updatedAt: nil,
+                routing: routing,
+                routingDigestVersion: 2,
+                routingSha256: try AppState.catalogRoutingDigestV2(routing: routing),
+                owner: owner
+            )
+        }
+
+        try await app.installManagedExitCatalog(
+            try v2Cache(revision: 10, clientUuid: "11111111-2222-4333-8444-555555555555"),
+            persistCache: false,
+            allowRuntimeTransition: false
+        )
+        XCTAssertTrue(app.applyProxySelection(exitNode.name))
+        app.isConnected = true
+        app.coreRuntime.isRunning = true
+        app.coreController = CoreControllerClient(port: 9)
+
+        // Rotating the homeTunnel credential while connected in Strict Three-Tier must stop the stale Core with strict protection held.
+        try await app.installManagedExitCatalog(
+            try v2Cache(revision: 11, clientUuid: "22222222-3333-4444-8555-666666666666"),
+            persistCache: false,
+            allowRuntimeTransition: true
+        )
+        await app.finishPendingDisconnect()
+
+        XCTAssertGreaterThanOrEqual(stopCoreCalls, 1)
+        XCTAssertFalse(app.isConnected)
+        XCTAssertTrue(app.isProtectionBlocked)
+        XCTAssertTrue(app.protectedReconnectPausedForUserAction)
+        XCTAssertFalse(app.protectedReconnectPauseLiftsOnNetworkChange)
+        XCTAssertTrue(KillSwitchService.isArmed)
+    }
 }

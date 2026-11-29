@@ -125,7 +125,9 @@ nonisolated extension ConfigPipeline {
         guard usable.contains(where: { $0.name == selected }) || (selected == homeNodeName && transport != nil) else {
             throw SingBoxError.invalidNode
         }
-        let homeTunnel = validatedHomeTunnel(overlay.claudeHomeTunnel, nodes: usable)
+        let homeTunnel = validatedHomeTunnel(overlay.claudeHomeTunnel, nodes: nodes) != nil
+            ? validatedHomeTunnel(overlay.claudeHomeTunnel, nodes: usable)
+            : nil
         let rawSocksValid = overlay.claudeHomeSocks5 == nil || validatedHomeSocks5(overlay.claudeHomeSocks5) != nil
         let homeSocks = homeTunnel == nil ? validatedHomeSocks5(overlay.claudeHomeSocks5) : nil
         let home = admittedResidentialTerminal(overlay: overlay, validatedOwnedNodes: usable)
@@ -201,7 +203,9 @@ nonisolated extension ConfigPipeline {
         if let homeTunnel {
             var homeChoices: [String] = []
             for base in homeTunnel.exitBaseNames {
-                guard let exitNode = usable.first(where: { $0.type == .vless && $0.name == base }),
+                guard let exitNode = usable.first(where: {
+                    $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8)
+                }),
                       let sni = exitNode.sni,
                       let key = exitNode.realityPublicKey,
                       let shortID = exitNode.realityShortId else {

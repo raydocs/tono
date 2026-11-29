@@ -299,6 +299,10 @@ pub(super) async fn run_stages(
     {
         let mut inner = state.lock().await;
         inner.sing_box_core = prepared.sing_box;
+        inner.live_tun_excluded_ips = proxy_endpoints
+            .iter()
+            .map(|endpoint| endpoint.ip.clone())
+            .collect();
     }
     let bundle = RuntimeBundle {
         yaml: prepared.document,
@@ -503,7 +507,7 @@ pub(super) async fn run_stages(
         transport: node.catalog_transport(),
     });
     spawn_network_monitor(state, app).await;
-    if deferred_catalog_rebuild && !session_mode.is_three_tier() {
+    if deferred_catalog_rebuild {
         super::switch::spawn_deferred_catalog_rebuild(state, app, generation);
         return Ok(());
     }

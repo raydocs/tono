@@ -6076,7 +6076,7 @@ async fn ai_home_start_requires_matching_contract_and_guards_session_mutations()
         {"type":"vless","tag":"Fixture Alpha","server":"93.184.216.34","server_port":443,
          "uuid":"00000000-0000-4000-8000-000000000000",
          "tls":{"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
-                "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}},
+                "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}},
         {"type":"selector","tag":"Tono-Exit","outbounds":["Fixture Alpha"],"default":"Fixture Alpha"}
     ]);
     let stable_bundle = crate::RuntimeBundle {
@@ -6260,7 +6260,7 @@ async fn strict_start_admits_paired_home_tunnel_and_deduplicates_vless_endpoints
             "server_port": 443,
             "uuid": "00000000-0000-4000-8000-000000000000",
             "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
-                    "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}
+                    "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}
         },
         {"type":"selector","tag":"Tono-Exit","outbounds":["Fixture Alpha"],"default":"Fixture Alpha"},
         {
@@ -6271,7 +6271,7 @@ async fn strict_start_admits_paired_home_tunnel_and_deduplicates_vless_endpoints
             "uuid": "11111111-1111-4111-8111-111111111111",
             "network": "tcp",
             "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
-                    "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}
+                    "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}
         },
         {
             "type": "selector",

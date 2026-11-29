@@ -150,7 +150,7 @@ extension SocketServer {
                     "enabled": true,
                     "server_name": "www.microsoft.com",
                     "utls": ["enabled": true, "fingerprint": "chrome"],
-                    "reality": ["enabled": true, "public_key": "0123456789abcdef0123456789abcdef0123456789a", "short_id": "0123456789abcdef"],
+                    "reality": ["enabled": true, "public_key": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08", "short_id": "0123456789abcdef"],
                 ]
                 var tunnelRuntime = folded
                 tunnelRuntime["outbounds"] = [

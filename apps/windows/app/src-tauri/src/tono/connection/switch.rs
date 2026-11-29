@@ -206,17 +206,16 @@ pub(super) fn hot_switch_allowed(previous: Option<&ValidatedNode>, next: &Valida
 
 pub(super) fn hot_switch_requires_cold_for_tun_exclusions(
     sing_box_core: bool,
-    old_endpoints: &[tono_service_protocol::ProxyEndpoint],
+    live_excluded_ips: &std::collections::BTreeSet<String>,
     new_endpoints: &[tono_service_protocol::ProxyEndpoint],
 ) -> bool {
     if !sing_box_core {
         return false;
     }
-    let old_ips: std::collections::BTreeSet<&str> =
-        old_endpoints.iter().map(|endpoint| endpoint.ip.as_str()).collect();
     let new_ips: std::collections::BTreeSet<&str> =
         new_endpoints.iter().map(|endpoint| endpoint.ip.as_str()).collect();
-    old_ips != new_ips
+    live_excluded_ips.len() != new_ips.len()
+        || !live_excluded_ips.iter().all(|ip| new_ips.contains(ip.as_str()))
 }
 
 pub async fn switch_selected_node(
@@ -269,9 +268,10 @@ pub async fn switch_selected_node(
         let port = inner.controller_port;
         let ai_home = inner.session_mode.is_ai_home();
         let sing_box_core = inner.sing_box_core;
-        (previous, next, routing, nodes, secret, port, ai_home, sing_box_core)
+        let live_tun_excluded_ips = inner.live_tun_excluded_ips.clone();
+        (previous, next, routing, nodes, secret, port, ai_home, sing_box_core, live_tun_excluded_ips)
     };
-    let (previous, next, routing, nodes, secret, port, ai_home, sing_box_core) = snapshot;
+    let (previous, next, routing, nodes, secret, port, ai_home, sing_box_core, live_tun_excluded_ips) = snapshot;
     // The controller proxy the runtime dials now (` · hy2` for an automatic hop).
     let previous_dial = previous
         .as_ref()
@@ -291,7 +291,7 @@ pub async fn switch_selected_node(
         .map(|node| proxy_endpoints_for(node, &nodes, routing.as_ref()))
         .unwrap_or_default();
     let new_endpoints = proxy_endpoints_for(&next, &nodes, routing.as_ref());
-    if hot_switch_requires_cold_for_tun_exclusions(sing_box_core, &old_endpoints, &new_endpoints) {
+    if hot_switch_requires_cold_for_tun_exclusions(sing_box_core, &live_tun_excluded_ips, &new_endpoints) {
         cold_switch_selected_node(state, app, generation, guard).await;
         return;
     }
@@ -527,11 +527,43 @@ pub(super) async fn cold_switch_selected_node(
     }
 }
 
+pub(super) fn prepare_three_tier_routing_change_teardown(
+    inner: &mut crate::tono::state::TonoInner,
+    generation: u64,
+) -> bool {
+    if inner.connect_generation != generation
+        || !inner.session_mode.is_three_tier()
+        || !inner.fsm.status().is_connected
+        || inner.fsm.status().is_connecting
+        || inner.fsm.status().is_disconnecting
+    {
+        return false;
+    }
+    inner.invalidate_connection(false);
+    inner.fsm.tunnel_died();
+    inner.controller_secret = None;
+    inner.controller_port = None;
+    true
+}
+
 /// Called by the detached catalog owner while it retains selection/policy ownership.
 pub(crate) async fn rebuild_for_catalog_routing_change(state: Arc<TonoState>, app: AppHandle, generation: u64) {
     let guard = state.begin_privileged_release().await;
     {
-        let inner = state.lock().await;
+        let mut inner = state.lock().await;
+        if inner.session_mode.is_three_tier() {
+            if !prepare_three_tier_routing_change_teardown(&mut inner, generation) {
+                return;
+            }
+            commands::emit_status(&app, &commands::status_of(&inner));
+            super::monitor::ensure_protection_resync_locked(&mut inner, || {
+                super::monitor::spawn_protection_resync(&state, &app)
+            });
+            drop(inner);
+            let _ = service::tono_stop_core(false).await;
+            drop(guard);
+            return;
+        }
         // A queued catalog update must not tear down a replacement or an in-flight connect.
         if inner.connect_generation != generation
             || !inner.fsm.status().is_connected
@@ -747,5 +779,37 @@ mod convergence_tests {
         assert!(!fsm.status().is_connected);
         assert!(fsm.status().is_protection_blocked);
         assert!(fsm.session_verified(), "retain the protected reconnect eligibility");
+    }
+
+    #[tokio::test]
+    async fn three_tier_routing_change_teardown_stops_connected_session_with_protection_held() {
+        use super::prepare_three_tier_routing_change_teardown;
+        use crate::tono::state::DesktopSessionMode;
+
+        let state = crate::tono::state::TonoState::for_test();
+        let mut inner = state.lock().await;
+        inner.session_mode = DesktopSessionMode::ThreeTier;
+        inner.fsm.begin_connect();
+        inner.fsm.mark_kill_switch_armed();
+        inner.fsm.mark_session_verified();
+        inner.fsm.connect_succeeded().unwrap();
+        inner.controller_secret = Some("secret".into());
+        inner.controller_port = Some(9097);
+        let generation = inner.connect_generation;
+
+        // Wrong generation is ignored.
+        assert!(!prepare_three_tier_routing_change_teardown(&mut inner, generation + 1));
+
+        assert!(prepare_three_tier_routing_change_teardown(&mut inner, generation));
+        assert!(!inner.fsm.status().is_connected);
+        assert!(inner.fsm.status().is_protection_blocked);
+        assert_eq!(inner.controller_secret, None);
+        assert_eq!(inner.controller_port, None);
+        assert_ne!(inner.connect_generation, generation);
+
+        // Non-Three-Tier session is ignored by the strict-only teardown helper.
+        inner.session_mode = DesktopSessionMode::Stable;
+        let stable_gen = inner.connect_generation;
+        assert!(!prepare_three_tier_routing_change_teardown(&mut inner, stable_gen));
     }
 }

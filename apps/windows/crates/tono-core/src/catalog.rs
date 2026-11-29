@@ -206,6 +206,8 @@ fn keep_home_tunnel(
     for base in &tunnel.exit_base_names {
         let valid_base = !base.is_empty()
             && base.chars().count() <= MAX_ROUTING_NAME_CHARS
+            && format!("{}{}", crate::config::HOME_TUNNEL_OUTBOUND_PREFIX, base)
+                != crate::config::HOME_SOCKS5_OUTBOUND_NAME
             && !base.bytes().any(|b| b < 0x20 || b == 0x7F || b == b',')
             && nodes
                 .iter()
@@ -1735,6 +1737,28 @@ mod tests {
         empty_bases.routing_sha256 = Some(routing_digest_v2(Some(&r_empty)).unwrap());
         empty_bases.routing = Some(r_empty);
         assert_eq!(validate_catalog(&empty_bases), Err(CatalogError::InvalidResponse));
+
+        // Base exit named "Residential" collides with "Tono-Home-Residential" selector tag.
+        let res_yaml = format!(
+            "proxies:\n{}\n{}",
+            NODE_YAML,
+            NODE_YAML
+                .replace("US Reality 01", "Residential")
+                .replace("9e107d9d-372b-4c81-8d2b-3f2d0a1b2c3d", "77777777-7777-4777-8777-777777777777")
+        );
+        let mut res_collision = catalog_with_yaml(4, &res_yaml);
+        let r_res = CatalogRouting {
+            home_tunnel: Some(CatalogHomeTunnel {
+                home_exit_id: "he-1".into(),
+                client_uuid: "22222222-3333-4444-8555-666666666666".into(),
+                exit_base_names: vec!["Residential".into()],
+            }),
+            ..Default::default()
+        };
+        res_collision.routing_digest_version = Some(2);
+        res_collision.routing_sha256 = Some(routing_digest_v2(Some(&r_res)).unwrap());
+        res_collision.routing = Some(r_res);
+        assert_eq!(validate_catalog(&res_collision), Err(CatalogError::InvalidResponse));
 
         // Hysteria2-only or unknown exit name fails closed.
         for bad_base in ["US Reality 01 · hy2", "Missing Exit"] {

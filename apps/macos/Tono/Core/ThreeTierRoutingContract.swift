@@ -8764,7 +8764,12 @@ nonisolated enum ThreeTierRoutingContract {
     private static func validRealityTLS(_ tls: [String: Any]) -> Bool {
         guard Set(tls.keys) == ["enabled", "server_name", "utls", "reality"],
               isJSONTrue(tls["enabled"]),
-              let sni = tls["server_name"] as? String, !sni.isEmpty,
+              let sni = tls["server_name"] as? String,
+              !sni.isEmpty, sni.utf8.count <= 253,
+              !sni.unicodeScalars.contains(where: {
+                  $0.value < 0x20 || $0.value == 0x7F
+                      || $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r"
+              }),
               let utls = tls["utls"] as? [String: Any],
               Set(utls.keys) == ["enabled", "fingerprint"],
               isJSONTrue(utls["enabled"]),
@@ -8772,11 +8777,31 @@ nonisolated enum ThreeTierRoutingContract {
               let reality = tls["reality"] as? [String: Any],
               Set(reality.keys) == ["enabled", "public_key", "short_id"],
               isJSONTrue(reality["enabled"]),
-              let publicKey = reality["public_key"] as? String, !publicKey.isEmpty,
-              let shortID = reality["short_id"] as? String, !shortID.isEmpty else {
+              let publicKey = reality["public_key"] as? String,
+              publicKey.utf8.count == 43,
+              publicKey.unicodeScalars.allSatisfy({
+                  ("A"..."Z").contains($0) || ("a"..."z").contains($0)
+                      || ("0"..."9").contains($0) || $0 == "-" || $0 == "_"
+              }),
+              let shortID = reality["short_id"] as? String,
+              !shortID.isEmpty, shortID.utf8.count <= 16, shortID.utf8.count.isMultiple(of: 2),
+              shortID.unicodeScalars.allSatisfy({
+                  ("0"..."9").contains($0) || ("a"..."f").contains($0) || ("A"..."F").contains($0)
+              }) else {
             return false
         }
-        return true
+        let padded = publicKey
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/") + "="
+        guard let decodedKey = Data(base64Encoded: padded),
+              decodedKey.count == 32 else {
+            return false
+        }
+        let canonicalPublicKey = decodedKey.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return canonicalPublicKey == publicKey
     }
 
     static func admitsHomeTunnelOutbounds(_ outbounds: [[String: Any]], requirePresent: Bool = false) -> Bool {
@@ -8821,7 +8846,7 @@ nonisolated enum ThreeTierRoutingContract {
         for outbound in outbounds where outbound["type"] as? String == "vless" {
             let tag = outbound["tag"] as? String ?? ""
             guard !tag.hasPrefix("Tono-Home-") else { continue }
-            guard let uuid = outbound["uuid"] as? String, !uuid.isEmpty else { return false }
+            guard let uuid = outbound["uuid"] as? String, isHyphenatedUUID(uuid) else { return false }
             cloudVlessUUIDs.insert(uuid.lowercased())
         }
 
@@ -8841,8 +8866,7 @@ nonisolated enum ThreeTierRoutingContract {
                   homeOut["network"] as? String == "tcp",
                   baseOut["type"] as? String == "vless",
                   let hUuid = homeOut["uuid"] as? String, isHyphenatedUUID(hUuid),
-                  let uUuid = baseOut["uuid"] as? String,
-                  !uUuid.isEmpty else { return false }
+                  let uUuid = baseOut["uuid"] as? String, isHyphenatedUUID(uUuid) else { return false }
             let lowerHomeUUID = hUuid.lowercased()
             guard lowerHomeUUID != uUuid.lowercased(),
                   !cloudVlessUUIDs.contains(lowerHomeUUID) else { return false }
@@ -8858,7 +8882,7 @@ nonisolated enum ThreeTierRoutingContract {
                   homeOut["server_port"] as? Int == port,
                   let hPortNum = homeOut["server_port"] as? NSNumber, CFGetTypeID(hPortNum) != CFBooleanGetTypeID(),
                   let baseTls = baseOut["tls"] as? [String: Any], validRealityTLS(baseTls),
-                  let homeTls = homeOut["tls"] as? [String: Any],
+                  let homeTls = homeOut["tls"] as? [String: Any], validRealityTLS(homeTls),
                   NSDictionary(dictionary: homeTls).isEqual(to: baseTls),
                   (homeOut["flow"] == nil && baseOut["flow"] == nil)
                       || (baseOut["flow"] as? String != nil && homeOut["flow"] as? String == baseOut["flow"] as? String)

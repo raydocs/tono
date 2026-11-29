@@ -351,6 +351,11 @@ pub fn build_runtime(input: RuntimeInput<'_>) -> Result<OwnedSingBoxRuntime, Sin
             if !seen_bases.insert(base.as_str()) {
                 continue;
             }
+            if format!("{}{}", config::HOME_TUNNEL_OUTBOUND_PREFIX, base)
+                == config::HOME_SOCKS5_OUTBOUND_NAME
+            {
+                return Err(UnsupportedHomeRoute);
+            }
             let Some((idx, exit_node)) = input
                 .nodes
                 .iter()

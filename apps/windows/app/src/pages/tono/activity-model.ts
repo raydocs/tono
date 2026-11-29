@@ -204,7 +204,13 @@ const observedActivityRoute = (
   ) {
     return 'direct'
   }
-  if (terminal === 'Tono-Home-Residential') return 'home'
+  if (
+    terminal === 'Tono-Home-Residential' ||
+    (terminal.startsWith('Tono-Home-') &&
+      terminal.length > 'Tono-Home-'.length)
+  ) {
+    return 'home'
+  }
   if (!catalogNames.includes(terminal)) return 'unknown'
   return connection.chains.includes('Tono-Claude-Home') &&
     !connection.chains.includes('Tono-Exit')

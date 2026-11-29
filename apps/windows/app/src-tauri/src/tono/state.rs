@@ -310,6 +310,8 @@ pub struct TonoInner {
     pub node_home_service_supported: Option<bool>,
     /// The core this connect armed. DIRECT in-place reload is mihomo-only.
     pub sing_box_core: bool,
+    /// Endpoint IPs written into `route_exclude_address` when the current Core started.
+    pub live_tun_excluded_ips: std::collections::BTreeSet<String>,
     /// Captured connect-time routing contract, never a live preference read.
     pub session_mode: DesktopSessionMode,
     pub catalog_tracker: CatalogTracker,
@@ -741,6 +743,7 @@ impl TonoInner {
         let retired = self.connect_generation;
         self.connect_generation = self.connect_generation.wrapping_add(1);
         self.resolver_policy_warning = None;
+        self.live_tun_excluded_ips.clear();
         // The retry loop of the retired session is aborted or stops at its next ownership
         // check; its right to retry must not outlive the session.
         self.retry_owner = None;
@@ -927,6 +930,7 @@ impl TonoState {
                 installation_id,
                 node_home_service_supported: None,
                 sing_box_core: false,
+                live_tun_excluded_ips: std::collections::BTreeSet::new(),
                 session_mode: DesktopSessionMode::Stable,
                 catalog_tracker: CatalogTracker::new(),
                 catalog_dir,

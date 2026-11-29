@@ -444,8 +444,10 @@ actor TonoAPIClient {
     func me() async throws -> TonoMeResponse { try await authorizedRequest("me", method: "GET") }
     func devices() async throws -> TonoDevicesResponse { try await authorizedRequest("devices", method: "GET") }
     func exitCatalog() async throws -> TonoExitCatalogResponse {
+        let probe = nodeHomeCapabilityProbe
+        let probed = await Task.detached(priority: .utility) { probe() }.value
         let supportsNodeHome: Bool
-        if let probed = nodeHomeCapabilityProbe() {
+        if let probed {
             confirmedNodeHomeAccept = probed
             supportsNodeHome = probed
         } else {

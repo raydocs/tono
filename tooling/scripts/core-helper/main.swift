@@ -1016,7 +1016,7 @@ func runOwnedRuntimeContractSelfTests() -> Bool {
             "enabled": true,
             "server_name": "www.microsoft.com",
             "utls": ["enabled": true, "fingerprint": "chrome"],
-            "reality": ["enabled": true, "public_key": "0123456789abcdef0123456789abcdef0123456789a", "short_id": "0123456789abcdef"],
+            "reality": ["enabled": true, "public_key": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08", "short_id": "0123456789abcdef"],
         ]
         let pairedExit: [String: Any] = [
             "type": "vless", "tag": "Fixture Cloud", "server": "203.0.113.7", "server_port": 443,
@@ -1098,11 +1098,41 @@ func runOwnedRuntimeContractSelfTests() -> Bool {
             ["type": "selector", "tag": "Tono-Exit", "outbounds": ["Fixture Cloud", "Fixture Cloud Two"], "default": "Fixture Cloud"],
             homeSel, graph["direct_outbound"] as! [String: Any],
         ]
+        var placeholderRealityBase = pairedExit
+        var badRealityTLS = baseVlessTLS
+        if var reality = badRealityTLS["reality"] as? [String: Any] {
+            reality["public_key"] = "key"
+            badRealityTLS["reality"] = reality
+        }
+        placeholderRealityBase["tls"] = badRealityTLS
+        var placeholderRealityHome = homeVless
+        placeholderRealityHome["tls"] = badRealityTLS
+        var placeholderRealityDoc = tunnelThreeTier
+        placeholderRealityDoc["outbounds"] = [
+            placeholderRealityBase, placeholderRealityHome, exitSel, homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+
+        var unhyphenatedCloud = pairedExit
+        unhyphenatedCloud["uuid"] = "22222222222242228222222222222222"
+        var unhyphenatedCloudDoc = tunnelThreeTier
+        unhyphenatedCloudDoc["outbounds"] = [
+            unhyphenatedCloud, homeVless, exitSel, homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+
+        var numericBoolHome = homeVless
+        var numericBoolTLS = baseVlessTLS
+        numericBoolTLS["enabled"] = NSNumber(value: 1)
+        numericBoolHome["tls"] = numericBoolTLS
+        var numericBoolDoc = tunnelThreeTier
+        numericBoolDoc["outbounds"] = [
+            pairedExit, numericBoolHome, exitSel, homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+
         var loneVlessStable = tunnelStable
         var rogueHome = pairedExit
         rogueHome["tag"] = "Tono-Home-Residential"
         loneVlessStable["outbounds"] = [pairedExit, exitSel, rogueHome]
-        guard ![badServer, badDetour, sameUUID, mixedExit, coexistingSocks, noRealityDoc, crossPairDoc].contains(where: {
+        guard ![badServer, badDetour, sameUUID, mixedExit, coexistingSocks, noRealityDoc, crossPairDoc, placeholderRealityDoc, unhyphenatedCloudDoc, numericBoolDoc].contains(where: {
                   ThreeTierRoutingContract.admits($0) || ownedRuntimeConfigIsSafe(aiText($0))
               }),
               !ownedRuntimeConfigIsSafe(aiText(orphanHome)),

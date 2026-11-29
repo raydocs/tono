@@ -216,10 +216,52 @@ final class ResidentialRoutingAdmissionTests: XCTestCase {
             .init(homeTunnel: .init(homeExitId: "exit-1", clientUuid: vless.uuid ?? "", exitBaseNames: ["Exit One"])),
             nodes: nodes
         ))
+        // Base name "Residential" collides with "Tono-Home-Residential" selector tag.
+        let residentialNode = try fixtureVLESSNode(name: "Residential", server: "93.184.216.36", uuid: "dddddddd-dddd-4ddd-8ddd-dddddddddddd")
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-1", clientUuid: hUuid, exitBaseNames: ["Residential"]),
+            nodes: nodes + [residentialNode]
+        ))
+        // NFC catalog node name does not match NFD exitBaseNames entry under byte-exact lookup.
+        let nfcNode = try fixtureVLESSNode(name: "Caf\u{00E9}", server: "93.184.216.37", uuid: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-1", clientUuid: hUuid, exitBaseNames: ["Cafe\u{0301}"]),
+            nodes: nodes + [nfcNode]
+        ))
         XCTAssertNotNil(ConfigPipeline.validatedHomeTunnel(
             .init(homeExitId: "exit-1", clientUuid: hUuid, exitBaseNames: ["Exit One"]),
             nodes: nodes
         ))
+    }
+
+    @MainActor
+    func testActivityRouteExplanationRecognizesHomeTunnelOutboundTerminals() {
+        let conn = APIConnection(
+            id: "conn-1",
+            metadata: APIConnectionMetadata(
+                network: "tcp",
+                type: "HTTPS",
+                process: "Claude",
+                processPath: nil,
+                sourceIP: nil,
+                destinationIP: "160.79.104.10",
+                sourcePort: nil,
+                destinationPort: "443",
+                host: "claude.ai"
+            ),
+            upload: 0,
+            download: 0,
+            start: "2026-11-28T00:00:00Z",
+            chains: ["Tono-Home-Fixture Beta", "Tono-Home-Residential"],
+            rule: "DOMAIN-SUFFIX",
+            rulePayload: "claude.ai"
+        )
+        let explanation = ActivityRouteExplanation(
+            connection: conn,
+            catalog: [],
+            residentialTerminal: ConfigPipeline.homeResidentialProxyName
+        )
+        XCTAssertEqual(explanation.path, .residential)
     }
 
     @MainActor
