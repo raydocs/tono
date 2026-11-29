@@ -945,7 +945,11 @@ mod convergence_tests {
 
     #[tokio::test]
     async fn three_tier_core_stop_reconciliation_retries_and_tracks_pending_state() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
         use super::{prepare_three_tier_routing_change_teardown, reconcile_three_tier_core_stop_with};
         use crate::tono::state::DesktopSessionMode;
 
@@ -958,8 +962,8 @@ mod convergence_tests {
             inner.fsm.mark_kill_switch_armed();
             inner.fsm.mark_session_verified();
             inner.fsm.connect_succeeded().unwrap();
-            let gen = inner.connect_generation;
-            prepare_three_tier_routing_change_teardown(&mut inner, gen).unwrap()
+            let initial_gen = inner.connect_generation;
+            prepare_three_tier_routing_change_teardown(&mut inner, initial_gen).unwrap()
         };
         let calls = AtomicUsize::new(0);
         let settled = reconcile_three_tier_core_stop_with(

@@ -446,5 +446,8 @@ final class ResidentialRoutingAdmissionTests: XCTestCase {
             allowRuntimeTransition: true
         )
         XCTAssertFalse(app.managedCatalogReloadPending)
+        app.isConnecting = false
+        app.connectingCatalogBaseline = nil
+        await app.finishPendingPersistence()
     }
 }
