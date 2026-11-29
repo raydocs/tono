@@ -922,6 +922,7 @@ export const translationKeys = [
   'tono.dashboard.errors.releaseNeedsRestart',
   'tono.dashboard.errors.releaseRecordCorrupt',
   'tono.dashboard.errors.staleGeneration',
+  'tono.dashboard.errors.strictRoutingChanged',
   'tono.dashboard.status.connecting',
   'tono.dashboard.status.disconnecting',
   'tono.dashboard.status.offline',

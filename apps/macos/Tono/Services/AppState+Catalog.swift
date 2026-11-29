@@ -271,75 +271,125 @@ extension AppState {
         // A removed exit already settled above: a hot switch owns the reload,
         // and reloadCoreConfig's failure path would bootstrap-disconnect the
         // session we just kept.
-        if isConnected, !(selectedCloudNodeWasRemoved && liveSessionTornDown) {
-            let previousSelected = previousCloudNodes.first {
-                proxyTarget($0.name, matches: previousSelection ?? "")
+        if (isConnected || isConnecting), !(selectedCloudNodeWasRemoved && liveSessionTornDown) {
+            let previousState: (
+                selectedName: String?,
+                selected: ProxyNode?,
+                home: ProxyNode?,
+                homeTunnel: TonoExitCatalogHomeTunnel?,
+                homeExits: [ProxyNode],
+                routingToken: String?
+            ) = if !isConnected, let baseline = connectingCatalogBaseline {
+                (
+                    baseline.selectedNodeName,
+                    baseline.selectedNode,
+                    baseline.homeNode,
+                    baseline.homeTunnel,
+                    baseline.homeTunnelExits,
+                    baseline.routingToken
+                )
+            } else {
+                (
+                    previousSelection,
+                    previousCloudNodes.first { proxyTarget($0.name, matches: previousSelection ?? "") },
+                    resolvedHomeNode(
+                        selectedNodeName: previousSelection ?? "",
+                        homeTunnel: previousHomeTunnel,
+                        homeProxy: previousHomeName,
+                        in: previousCloudNodes
+                    ),
+                    previousHomeTunnel,
+                    Self.homeTunnelExits(for: previousHomeTunnel, in: previousCloudNodes),
+                    previousRoutingToken
+                )
             }
             let nextSelected = nodes.first {
-                proxyTarget($0.name, matches: previousSelection ?? "")
+                proxyTarget($0.name, matches: previousState.selectedName ?? "")
             }
-            let previousHome: ProxyNode?
-            if let previousHomeTunnel {
-                previousHome = ConfigPipeline.selectedHomeTunnelExit(
-                    selectedNodeName: previousSelection ?? "",
-                    tunnel: previousHomeTunnel,
-                    nodes: previousCloudNodes
-                )
-            } else {
-                previousHome = previousHomeName.flatMap { homeName in
-                    previousCloudNodes.first { proxyTarget($0.name, matches: homeName) }
-                }
-            }
-            let nextHome: ProxyNode?
-            if let tunnel = validatedRouting?.homeTunnel {
-                nextHome = ConfigPipeline.selectedHomeTunnelExit(
-                    selectedNodeName: previousSelection ?? "",
-                    tunnel: tunnel,
-                    nodes: nodes
-                )
-            } else {
-                nextHome = (validatedRouting?.homeProxy).flatMap { homeName in
-                    nodes.first { proxyTarget($0.name, matches: homeName) }
-                }
-            }
-            let homeTunnelEndpointsChanged: Bool = {
-                guard let prevT = previousHomeTunnel, let nextT = validatedRouting?.homeTunnel else {
-                    return previousHomeTunnel != nil || validatedRouting?.homeTunnel != nil
-                }
-                let prevExits = prevT.exitBaseNames.compactMap { base in
-                    previousCloudNodes.first { $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8) }
-                }
-                let nextExits = nextT.exitBaseNames.compactMap { base in
-                    nodes.first { $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8) }
-                }
-                guard prevExits.count == nextExits.count else { return true }
-                return zip(prevExits, nextExits).contains { !$0.0.liveSessionIdentity(matches: $0.1) }
-            }()
-            let routingChanged = previousRoutingToken != routingToken || homeTunnelEndpointsChanged
-            if CatalogLiveSession.shouldReload(
-                previousSelected: previousSelected,
+            let nextHome = resolvedHomeNode(
+                selectedNodeName: previousState.selectedName ?? "",
+                homeTunnel: validatedRouting?.homeTunnel,
+                homeProxy: validatedRouting?.homeProxy,
+                in: nodes
+            )
+            let homeTunnelEndpointsChanged = Self.homeTunnelEndpointsChanged(
+                previousTunnel: previousState.homeTunnel,
+                previousExits: previousState.homeExits,
+                nextTunnel: validatedRouting?.homeTunnel,
+                nextNodes: nodes
+            )
+            let routingChanged = previousState.routingToken != routingToken || homeTunnelEndpointsChanged
+            let shouldReload = CatalogLiveSession.shouldReload(
+                previousSelected: previousState.selected,
                 nextSelected: nextSelected,
-                previousHome: previousHome,
+                previousHome: previousState.home,
                 nextHome: nextHome,
                 routingChanged: routingChanged,
-                switchTargetChanged: switchTargetChanged
-            ) {
-                if switchTargetChanged {
-                    LocalTrafficAudit.shared.recordEvent(
-                        "managed_catalog_switch_target_changed",
-                        details: ["revision": String(catalog.revision)]
-                    )
+                switchTargetChanged: isConnected ? switchTargetChanged : false
+            )
+            if shouldReload {
+                if isConnected {
+                    if switchTargetChanged {
+                        LocalTrafficAudit.shared.recordEvent(
+                            "managed_catalog_switch_target_changed",
+                            details: ["revision": String(catalog.revision)]
+                        )
+                    }
+                    applyManagedCatalogToRuntime()
+                } else {
+                    managedCatalogReloadPending = true
                 }
-                applyManagedCatalogToRuntime()
             } else {
+                if !isConnected, connectingCatalogBaseline != nil {
+                    managedCatalogReloadPending = false
+                }
                 LocalTrafficAudit.shared.recordEvent(
                     "managed_catalog_apply_skipped_selected_unchanged",
                     details: ["revision": String(catalog.revision)]
                 )
             }
-        } else if isConnecting {
-            managedCatalogReloadPending = true
         }
+    }
+
+    func resolvedHomeNode(
+        selectedNodeName: String,
+        homeTunnel: TonoExitCatalogHomeTunnel?,
+        homeProxy: String?,
+        in nodes: [ProxyNode]
+    ) -> ProxyNode? {
+        if let homeTunnel {
+            return ConfigPipeline.selectedHomeTunnelExit(
+                selectedNodeName: selectedNodeName,
+                tunnel: homeTunnel,
+                nodes: nodes
+            )
+        }
+        return homeProxy.flatMap { homeName in
+            nodes.first { proxyTarget($0.name, matches: homeName) }
+        }
+    }
+
+    static func homeTunnelExits(
+        for tunnel: TonoExitCatalogHomeTunnel?,
+        in nodes: [ProxyNode]
+    ) -> [ProxyNode] {
+        guard let tunnel else { return [] }
+        return tunnel.exitBaseNames.compactMap { base in
+            nodes.first { $0.type == .vless && $0.catalogWireName.utf8.elementsEqual(base.utf8) }
+        }
+    }
+
+    private static func homeTunnelEndpointsChanged(
+        previousTunnel: TonoExitCatalogHomeTunnel?,
+        previousExits: [ProxyNode],
+        nextTunnel: TonoExitCatalogHomeTunnel?,
+        nextNodes: [ProxyNode]
+    ) -> Bool {
+        guard previousTunnel != nil || nextTunnel != nil else { return false }
+        guard previousTunnel != nil, let nextTunnel else { return true }
+        let nextExits = homeTunnelExits(for: nextTunnel, in: nextNodes)
+        guard previousExits.count == nextExits.count else { return true }
+        return zip(previousExits, nextExits).contains { !$0.0.liveSessionIdentity(matches: $0.1) }
     }
 
     /// Freshness of the sibling routing document — the home proxy, the default
@@ -677,6 +727,8 @@ extension AppState {
         managedCatalogDigest = nil
         managedCatalogRoutingToken = nil
         managedCatalogRouting = nil
+        managedCatalogReloadPending = false
+        connectingCatalogBaseline = nil
         refreshTrafficInfrastructureDestinations()
         saveProxyRegionsOnly()
         let processor = managedCatalogProcessor

@@ -312,6 +312,9 @@ pub struct TonoInner {
     pub sing_box_core: bool,
     /// Endpoint IPs written into `route_exclude_address` when the current Core started.
     pub live_tun_excluded_ips: std::collections::BTreeSet<String>,
+    /// True after a Strict Three-Tier teardown queued an unconfirmed Core stop that
+    /// `protection_resync_loop` must keep retrying while WFP stays armed.
+    pub pending_core_stop_reconciliation: bool,
     /// Captured connect-time routing contract, never a live preference read.
     pub session_mode: DesktopSessionMode,
     pub catalog_tracker: CatalogTracker,
@@ -744,6 +747,7 @@ impl TonoInner {
         self.connect_generation = self.connect_generation.wrapping_add(1);
         self.resolver_policy_warning = None;
         self.live_tun_excluded_ips.clear();
+        self.pending_core_stop_reconciliation = false;
         // The retry loop of the retired session is aborted or stops at its next ownership
         // check; its right to retry must not outlive the session.
         self.retry_owner = None;
@@ -931,6 +935,7 @@ impl TonoState {
                 node_home_service_supported: None,
                 sing_box_core: false,
                 live_tun_excluded_ips: std::collections::BTreeSet::new(),
+                pending_core_stop_reconciliation: false,
                 session_mode: DesktopSessionMode::Stable,
                 catalog_tracker: CatalogTracker::new(),
                 catalog_dir,

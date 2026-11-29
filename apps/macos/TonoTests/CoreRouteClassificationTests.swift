@@ -748,4 +748,107 @@ final class CoreRouteClassificationTests: XCTestCase {
             LocalTrafficAudit.unclassifiedRoute
         )
     }
+
+    func testHomeTunnelTerminalsCountAsResidentialWhenSelectorIsAdmitted() {
+        let wasEnabled = LocalTrafficAudit.isClaudeTrafficResearchEnabled
+        LocalTrafficAudit.shared.setClaudeTrafficResearchEnabled(true)
+        LocalTrafficAudit.setAssistantDirectFirstMember(ConfigPipeline.homeResidentialProxyName)
+        defer {
+            LocalTrafficAudit.setAssistantDirectFirstMember(nil)
+            LocalTrafficAudit.shared.setResidentialRouteContext(nil)
+            LocalTrafficAudit.shared.setClaudeTrafficResearchEnabled(wasEnabled)
+        }
+
+        let metadata = APIConnectionMetadata(
+            network: "tcp",
+            type: "HTTPS",
+            process: "Claude",
+            processPath: "/Applications/Claude.app/Contents/MacOS/Claude",
+            sourceIP: "198.18.0.1",
+            destinationIP: "203.0.113.1",
+            sourcePort: "51000",
+            destinationPort: "443",
+            host: "api.anthropic.com"
+        )
+        func conn(chains: [String]) -> APIConnection {
+            APIConnection(
+                id: UUID().uuidString,
+                metadata: metadata,
+                upload: 1,
+                download: 2,
+                start: "now",
+                chains: chains,
+                rule: "DOMAIN-SUFFIX",
+                rulePayload: "anthropic.com"
+            )
+        }
+
+        let selectorContext = ResidentialRouteAuditContext(
+            generation: 1,
+            runtimeConfigDigest: "fixture",
+            admittedTerminal: ConfigPipeline.homeResidentialProxyName
+        )
+        XCTAssertEqual(
+            LocalTrafficAudit.routeClassification(
+                conn(chains: ["Tono-Home-US-1", ConfigPipeline.homeResidentialProxyName]),
+                residentialContext: selectorContext
+            ),
+            "RESIDENTIAL"
+        )
+        XCTAssertEqual(
+            LocalTrafficAudit.routeClassification(
+                conn(chains: [ConfigPipeline.homeTunnelOutboundPrefix]),
+                residentialContext: selectorContext
+            ),
+            "PROXIED",
+            "empty Tono-Home- suffix must not classify as residential"
+        )
+        XCTAssertEqual(
+            LocalTrafficAudit.routeClassification(
+                conn(chains: ["Wrong-Terminal", "Tono-Home-US-1"]),
+                residentialContext: selectorContext
+            ),
+            "PROXIED",
+            "selector-only chain position must not classify as residential"
+        )
+        let nodeContext = ResidentialRouteAuditContext(
+            generation: 2,
+            runtimeConfigDigest: "fixture-node",
+            admittedTerminal: "Home01"
+        )
+        XCTAssertEqual(
+            LocalTrafficAudit.routeClassification(
+                conn(chains: ["Tono-Home-US-1"]),
+                residentialContext: nodeContext
+            ),
+            "PROXIED",
+            "Tono-Home-* must not satisfy a non-selector admittedTerminal"
+        )
+
+        XCTAssertNil(
+            LocalTrafficAudit.managedDirectGroupThatFellBack(
+                "[TCP] 198.18.0.1:6(Claude) --> api.anthropic.com:443 match RULE "
+                + "using Tono-Claude-Home[Tono-Home-US-1]"
+            )
+        )
+
+        let protection = TrafficAuditProtectionSnapshot(
+            connected: true,
+            connecting: false,
+            protectionBlocked: false,
+            killSwitchArmed: true,
+            tunPresent: true,
+            protectedDNSConfigured: true,
+            selectedExit: "US"
+        )
+        LocalTrafficAudit.shared.setResidentialRouteContext(selectorContext)
+        LocalTrafficAudit.shared.recordConnections(
+            [conn(chains: ["Tono-Home-US-1", ConfigPipeline.homeResidentialProxyName])],
+            protection: protection,
+            residentialContext: selectorContext
+        )
+        let snapshot = LocalTrafficAudit.shared.claudeTrafficResearchSnapshot()
+        XCTAssertEqual(snapshot.residentialConnectionCount, 1)
+        XCTAssertEqual(snapshot.unsafeProtectionObservationCount, 0)
+    }
 }

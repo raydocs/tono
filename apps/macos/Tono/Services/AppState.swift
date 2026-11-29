@@ -358,7 +358,16 @@ final class AppState {
     var isClaudeHomeConfigured: Bool {
         managedCatalogRouting?.hasResidentialHome == true || managedCatalogRouting?.homeProxy != nil
     }
+    struct CatalogRuntimeBaseline {
+        let selectedNodeName: String?
+        let selectedNode: ProxyNode?
+        let homeNode: ProxyNode?
+        let homeTunnel: TonoExitCatalogHomeTunnel?
+        let homeTunnelExits: [ProxyNode]
+        let routingToken: String?
+    }
     var managedCatalogReloadPending = false
+    var connectingCatalogBaseline: CatalogRuntimeBaseline?
     var managedTrafficPolicy = TonoTrafficPolicy(
         version: 1,
         domains: [],

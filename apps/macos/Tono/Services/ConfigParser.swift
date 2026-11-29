@@ -209,6 +209,7 @@ nonisolated struct ConfigParser {
             server: server, port: port,
             uuid: uuid
         )
+        node.rawName = rawName == name ? nil : rawName
         node.sni = params["sni"] ?? params["serverName"]
         node.network = params["type"].flatMap { $0 == "tcp" ? nil : $0 }
         node.wsPath = params["path"]
@@ -427,6 +428,7 @@ nonisolated struct ConfigParser {
             uuid: dict["uuid"],
             cipher: dict["cipher"]
         )
+        node.rawName = rawName == name ? nil : rawName
         node.sni = dict["sni"] ?? dict["servername"]
         if let scv = dict["skip-cert-verify"], scv == "true" { node.skipCertVerify = true }
         if let net = dict["network"], net != "tcp" { node.network = net }

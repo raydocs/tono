@@ -414,6 +414,28 @@ nonisolated final class LocalTrafficAudit: @unchecked Sendable {
     /// over `Tono-China-App` reads `Tono-China-App[US-VLESS-Reality]`, never
     /// `[Tono-Exit]`. So the test is "not the member it should be on", which
     /// needs no knowledge of which exit node happens to be selected.
+    /// Matches an observed terminal against the admitted residential terminal,
+    /// recognizing individual `Tono-Home-<Base>` outbounds when the runtime admits
+    /// the `Tono-Home-Residential` selector.
+    static func matchesAdmittedResidentialTerminal(
+        _ observed: String,
+        admitted: String,
+        caseInsensitive: Bool = false
+    ) -> Bool {
+        let lhs = caseInsensitive ? observed.uppercased() : observed
+        let rhs = caseInsensitive ? admitted.uppercased() : admitted
+        if lhs == rhs { return true }
+        let residential = caseInsensitive
+            ? ConfigPipeline.homeResidentialProxyName.uppercased()
+            : ConfigPipeline.homeResidentialProxyName
+        let prefix = caseInsensitive
+            ? ConfigPipeline.homeTunnelOutboundPrefix.uppercased()
+            : ConfigPipeline.homeTunnelOutboundPrefix
+        return rhs == residential
+            && lhs.hasPrefix(prefix)
+            && lhs.count > prefix.count
+    }
+
     static func managedDirectGroupThatFellBack(_ message: String) -> String? {
         guard let using = message.range(of: " using ", options: .backwards),
               message[message.startIndex..<using.lowerBound].contains(" match ")
@@ -428,7 +450,7 @@ nonisolated final class LocalTrafficAudit: @unchecked Sendable {
         let group = String(outbound[outbound.startIndex..<open])
         guard let expected = directFirstMember(for: group) else { return nil }
         let selected = String(outbound[outbound.index(after: open)..<close])
-        return selected == expected ? nil : group
+        return Self.matchesAdmittedResidentialTerminal(selected, admitted: expected) ? nil : group
     }
 
     /// Classify one Mihomo log line's routing decision.

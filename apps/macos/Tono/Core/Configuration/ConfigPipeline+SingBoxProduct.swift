@@ -204,7 +204,7 @@ nonisolated extension ConfigPipeline {
             var homeChoices: [String] = []
             for base in homeTunnel.exitBaseNames {
                 guard let exitNode = usable.first(where: {
-                    $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8)
+                    $0.type == .vless && $0.catalogWireName.utf8.elementsEqual(base.utf8)
                 }),
                       let sni = exitNode.sni,
                       let key = exitNode.realityPublicKey,

@@ -90,6 +90,7 @@ nonisolated extension ConfigPipeline {
         guard !tunnel.exitBaseNames.isEmpty else { return nil }
         var uniqueBases: [String] = []
         var seen: Set<[UInt8]> = []
+        var seenOutboundNames: Set<[UInt8]> = []
         for base in tunnel.exitBaseNames {
             guard !base.isEmpty, base.count <= 200,
                   "\(homeTunnelOutboundPrefix)\(base)" != homeResidentialProxyName,
@@ -97,12 +98,16 @@ nonisolated extension ConfigPipeline {
                       $0.value < 0x20 || $0.value == 0x7F || $0.value == 0x2C
                   }),
                   let exitNode = nodes.first(where: {
-                      $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8)
+                      $0.type == .vless && $0.catalogWireName.utf8.elementsEqual(base.utf8)
                   }),
+                  "\(homeTunnelOutboundPrefix)\(exitNode.name)" != homeResidentialProxyName,
                   exitNode.uuid?.lowercased() != uuid.lowercased() else {
                 return nil
             }
             if seen.insert(Array(base.utf8)).inserted {
+                guard seenOutboundNames.insert(Array(exitNode.name.utf8)).inserted else {
+                    return nil
+                }
                 uniqueBases.append(base)
             }
         }
@@ -119,14 +124,19 @@ nonisolated extension ConfigPipeline {
         nodes: [ProxyNode]
     ) -> ProxyNode? {
         let selectedBase = ProxyNode.catalogBaseName(for: selectedNodeName)
+        let selectedBaseClean = ProxyNode.catalogBaseName(
+            for: ConfigParser.extractFlag(from: selectedNodeName).cleanName
+        )
         var firstVless: ProxyNode?
         for base in tunnel.exitBaseNames {
             guard let candidate = nodes.first(where: {
-                $0.type == .vless && $0.name.utf8.elementsEqual(base.utf8)
+                $0.type == .vless && $0.catalogWireName.utf8.elementsEqual(base.utf8)
             }) else {
                 continue
             }
-            if candidate.name.utf8.elementsEqual(selectedBase.utf8) {
+            if candidate.catalogWireName.utf8.elementsEqual(selectedBase.utf8)
+                || candidate.name.utf8.elementsEqual(selectedBase.utf8)
+                || candidate.name.utf8.elementsEqual(selectedBaseClean.utf8) {
                 return candidate
             }
             if firstVless == nil {

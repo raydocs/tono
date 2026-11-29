@@ -124,6 +124,13 @@ nonisolated struct ProxyNode: Identifiable, Codable, Hashable, Sendable {
     var hy2DownMbps: Int?
     var realityPublicKey: String?
     var realityShortId: String?
+    /// Original wire name from the YAML/catalog before leading-flag extraction,
+    /// nil when identical to `name` or synthetically constructed.
+    var rawName: String? = nil
+
+    /// Catalog wire name used for byte-exact server directives (`exitBaseNames`),
+    /// falling back to `name` when unchanged or absent.
+    var catalogWireName: String { rawName ?? name }
 
     // Display helpers
     /// Wire names the catalog still ships without a city. Without an entry the
@@ -225,6 +232,7 @@ nonisolated struct ProxyNode: Identifiable, Codable, Hashable, Sendable {
     /// match this; a dest/SNI/credential change on the connected node must.
     func liveSessionIdentity(matches other: ProxyNode) -> Bool {
         name == other.name
+            && catalogWireName == other.catalogWireName
             && type == other.type
             && server == other.server
             && port == other.port
@@ -245,7 +253,7 @@ nonisolated struct ProxyNode: Identifiable, Codable, Hashable, Sendable {
     var latencyColor: LatencyLevel { LatencyLevel.level(for: latency, kind: .exit) }
 
     enum CodingKeys: String, CodingKey {
-        case id, flag, name, type, server, port, relay, latency, isActive, subscriptionId
+        case id, flag, name, rawName, type, server, port, relay, latency, isActive, subscriptionId
         case username, password, uuid, cipher, udp
         case sni, skipCertVerify, network, wsPath, wsHost, grpcServiceName, tls, alterId
         case flow, clientFingerprint, tlsFingerprint, certificatePublicKeySHA256, hy2DownMbps, realityPublicKey, realityShortId

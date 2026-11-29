@@ -527,23 +527,95 @@ pub(super) async fn cold_switch_selected_node(
     }
 }
 
+pub(super) const STRICT_ROUTING_CHANGED_ERROR: &str =
+    "TONO_STRICT_ROUTING_CHANGED: Your routing configuration changed. Strict mode is still blocking traffic. Click Restore internet before reconnecting.";
+
 pub(super) fn prepare_three_tier_routing_change_teardown(
     inner: &mut crate::tono::state::TonoInner,
     generation: u64,
-) -> bool {
+) -> Option<u64> {
     if inner.connect_generation != generation
         || !inner.session_mode.is_three_tier()
         || !inner.fsm.status().is_connected
         || inner.fsm.status().is_connecting
         || inner.fsm.status().is_disconnecting
     {
-        return false;
+        return None;
     }
     inner.invalidate_connection(false);
-    inner.fsm.tunnel_died();
+    inner.pending_core_stop_reconciliation = true;
+    let _ = inner.fsm.tunnel_died();
     inner.controller_secret = None;
     inner.controller_port = None;
-    true
+    inner.connect_error = Some(STRICT_ROUTING_CHANGED_ERROR.to_string());
+    inner.connect_error_at_ms = Some(commands::epoch_millis());
+    Some(inner.connect_generation)
+}
+
+/// Ensure the stale Strict Three-Tier Core is stopped before declaring teardown
+/// settled. Retries once on transient IPC error and checks Service snapshots to
+/// see whether the Core already exited; if stop remains unproven, keeps
+/// `pending_core_stop_reconciliation = true` so `protection_resync_loop` keeps
+/// retrying while WFP remains armed.
+pub(super) async fn reconcile_three_tier_core_stop_with<Stop, StopFut, Snap, SnapFut>(
+    state: &Arc<TonoState>,
+    teardown_generation: u64,
+    mut stop_core: Stop,
+    mut snapshot: Snap,
+    retry_delay: Duration,
+) -> bool
+where
+    Stop: FnMut() -> StopFut,
+    StopFut: std::future::Future<Output = anyhow::Result<()>>,
+    Snap: FnMut() -> SnapFut,
+    SnapFut: std::future::Future<Output = anyhow::Result<tono_service_protocol::ServiceStatusSnapshot>>,
+{
+    for attempt in 1..=2 {
+        match stop_core().await {
+            Ok(()) => {
+                let mut inner = state.lock().await;
+                if inner.connect_generation == teardown_generation {
+                    inner.pending_core_stop_reconciliation = false;
+                }
+                return true;
+            }
+            Err(error) => {
+                logging!(
+                    warn,
+                    Type::Service,
+                    "Tono: 严格模式目录路由变更停止核心失败（尝试 {attempt}/2）: {error:#}"
+                );
+                if let Ok(snap) = snapshot().await
+                    && super::monitor::snapshot_proves_core_stopped(&snap)
+                {
+                    let mut inner = state.lock().await;
+                    if inner.connect_generation == teardown_generation {
+                        inner.pending_core_stop_reconciliation = false;
+                    }
+                    logging!(
+                        info,
+                        Type::Service,
+                        "Tono: 停止响应异常但 Service 状态已证明严格模式旧核心已停止"
+                    );
+                    return true;
+                }
+            }
+        }
+        if attempt == 1 {
+            if !retry_delay.is_zero() {
+                tokio::time::sleep(retry_delay).await;
+            }
+            if state.lock().await.connect_generation != teardown_generation {
+                return false;
+            }
+        }
+    }
+    logging!(
+        warn,
+        Type::Service,
+        "Tono: 严格模式旧核心停止未确认，保持严格封锁并交由保护同步循环继续重试停止"
+    );
+    false
 }
 
 /// Called by the detached catalog owner while it retains selection/policy ownership.
@@ -552,15 +624,36 @@ pub(crate) async fn rebuild_for_catalog_routing_change(state: Arc<TonoState>, ap
     {
         let mut inner = state.lock().await;
         if inner.session_mode.is_three_tier() {
-            if !prepare_three_tier_routing_change_teardown(&mut inner, generation) {
+            let Some(teardown_generation) =
+                prepare_three_tier_routing_change_teardown(&mut inner, generation)
+            else {
                 return;
-            }
-            commands::emit_status(&app, &commands::status_of(&inner));
+            };
             super::monitor::ensure_protection_resync_locked(&mut inner, || {
                 super::monitor::spawn_protection_resync(&state, &app)
             });
             drop(inner);
-            let _ = service::tono_stop_core(false).await;
+            logging!(
+                warn,
+                Type::Service,
+                "Tono: 严格模式目录路由已变更，停止旧核心并保持严格封锁等待恢复正常网络后重连"
+            );
+            state.audit().log(AuditEvent::ProtectedOffline {
+                reason: "catalogRoutingChanged",
+            });
+            reconcile_three_tier_core_stop_with(
+                &state,
+                teardown_generation,
+                || service::tono_stop_core(false),
+                service::tono_service_status_snapshot,
+                Duration::from_millis(500),
+            )
+            .await;
+            let inner = state.lock().await;
+            if inner.connect_generation == teardown_generation {
+                commands::emit_status(&app, &commands::status_of(&inner));
+            }
+            drop(inner);
             drop(guard);
             return;
         }
@@ -783,7 +876,7 @@ mod convergence_tests {
 
     #[tokio::test]
     async fn three_tier_routing_change_teardown_stops_connected_session_with_protection_held() {
-        use super::prepare_three_tier_routing_change_teardown;
+        use super::{STRICT_ROUTING_CHANGED_ERROR, prepare_three_tier_routing_change_teardown};
         use crate::tono::state::DesktopSessionMode;
 
         let state = crate::tono::state::TonoState::for_test();
@@ -798,18 +891,155 @@ mod convergence_tests {
         let generation = inner.connect_generation;
 
         // Wrong generation is ignored.
-        assert!(!prepare_three_tier_routing_change_teardown(&mut inner, generation + 1));
+        assert_eq!(prepare_three_tier_routing_change_teardown(&mut inner, generation + 1), None);
 
-        assert!(prepare_three_tier_routing_change_teardown(&mut inner, generation));
+        let teardown_gen = prepare_three_tier_routing_change_teardown(&mut inner, generation)
+            .expect("matching Three-Tier connected session must tear down");
+        assert_eq!(teardown_gen, inner.connect_generation);
+        assert_ne!(teardown_gen, generation);
         assert!(!inner.fsm.status().is_connected);
         assert!(inner.fsm.status().is_protection_blocked);
+        assert!(inner.pending_core_stop_reconciliation);
         assert_eq!(inner.controller_secret, None);
         assert_eq!(inner.controller_port, None);
-        assert_ne!(inner.connect_generation, generation);
+        assert_eq!(
+            inner.connect_error.as_deref(),
+            Some(STRICT_ROUTING_CHANGED_ERROR)
+        );
+        assert!(inner.connect_error_at_ms.is_some());
 
         // Non-Three-Tier session is ignored by the strict-only teardown helper.
         inner.session_mode = DesktopSessionMode::Stable;
         let stable_gen = inner.connect_generation;
-        assert!(!prepare_three_tier_routing_change_teardown(&mut inner, stable_gen));
+        assert_eq!(prepare_three_tier_routing_change_teardown(&mut inner, stable_gen), None);
+    }
+
+    fn stopped_snapshot_for_switch_test() -> tono_service_protocol::ServiceStatusSnapshot {
+        tono_service_protocol::ServiceStatusSnapshot {
+            snapshot_generation: 1,
+            active_operation: None,
+            is_active: false,
+            active_generation: None,
+            service_state: tono_service_protocol::ServiceLifecycleState::Running,
+            core_pid: None,
+            core_generation: 0,
+            core_started_at: None,
+            last_core_exit_reason: None,
+            restart_count: 0,
+            last_recovery_at: None,
+            desired_core_should_be_running: false,
+            desired_generation: 0,
+            desired_updated_at: 0,
+            desired_state_unknown: false,
+            macos_kill_switch_wanted: false,
+            macos_kill_switch_live: false,
+            macos_kill_switch_mode: Default::default(),
+            kill_switch: None,
+            network_events: Default::default(),
+            update_attempt_pending: None,
+            release_generation: None,
+            kill_switch_held_by_another_user: false,
+            ai_hold_retained: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn three_tier_core_stop_reconciliation_retries_and_tracks_pending_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use super::{prepare_three_tier_routing_change_teardown, reconcile_three_tier_core_stop_with};
+        use crate::tono::state::DesktopSessionMode;
+
+        // 1) Succeeds on first stop call and clears reconciliation flag.
+        let state = Arc::new(crate::tono::state::TonoState::for_test());
+        let teardown_gen = {
+            let mut inner = state.lock().await;
+            inner.session_mode = DesktopSessionMode::ThreeTier;
+            inner.fsm.begin_connect();
+            inner.fsm.mark_kill_switch_armed();
+            inner.fsm.mark_session_verified();
+            inner.fsm.connect_succeeded().unwrap();
+            let gen = inner.connect_generation;
+            prepare_three_tier_routing_change_teardown(&mut inner, gen).unwrap()
+        };
+        let calls = AtomicUsize::new(0);
+        let settled = reconcile_three_tier_core_stop_with(
+            &state,
+            teardown_gen,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            || async { anyhow::bail!("unused") },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(settled);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!state.lock().await.pending_core_stop_reconciliation);
+
+        // 2) Stop error + snapshot proving Core stopped settles immediately without retry.
+        state.lock().await.pending_core_stop_reconciliation = true;
+        let stop_calls = AtomicUsize::new(0);
+        let settled = reconcile_three_tier_core_stop_with(
+            &state,
+            teardown_gen,
+            || {
+                stop_calls.fetch_add(1, Ordering::SeqCst);
+                async { anyhow::bail!("reply lost") }
+            },
+            || async { Ok(stopped_snapshot_for_switch_test()) },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(settled);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert!(!state.lock().await.pending_core_stop_reconciliation);
+
+        // 3) First stop fails with active Core, second attempt succeeds.
+        state.lock().await.pending_core_stop_reconciliation = true;
+        let stop_calls = AtomicUsize::new(0);
+        let settled = reconcile_three_tier_core_stop_with(
+            &state,
+            teardown_gen,
+            || {
+                let n = stop_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        anyhow::bail!("transient ipc error")
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            || async {
+                let mut active = stopped_snapshot_for_switch_test();
+                active.is_active = true;
+                active.core_pid = Some(999);
+                Ok(active)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(settled);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 2);
+        assert!(!state.lock().await.pending_core_stop_reconciliation);
+
+        // 4) Persistent failure with active Core keeps pending_core_stop_reconciliation = true.
+        state.lock().await.pending_core_stop_reconciliation = true;
+        let settled = reconcile_three_tier_core_stop_with(
+            &state,
+            teardown_gen,
+            || async { anyhow::bail!("ipc down") },
+            || async {
+                let mut active = stopped_snapshot_for_switch_test();
+                active.is_active = true;
+                active.core_pid = Some(999);
+                Ok(active)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(!settled);
+        assert!(state.lock().await.pending_core_stop_reconciliation);
     }
 }

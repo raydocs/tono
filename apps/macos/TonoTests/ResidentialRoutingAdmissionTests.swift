@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import Tono
 
@@ -282,5 +283,168 @@ final class ResidentialRoutingAdmissionTests: XCTestCase {
             app.claudeHomeDialEndpoints(excluding: hy2),
             [.init(host: "93.184.216.34", port: 443, transport: "tcp")]
         )
+    }
+
+    @MainActor
+    func testValidatedHomeTunnelMatchesRawYAMLNameWithLeadingFlagEmoji() throws {
+        let flagged = try fixtureVLESSNode(name: "🇺🇸 US Reality 01", server: "93.184.216.38")
+        XCTAssertEqual(flagged.name, "US Reality 01")
+        XCTAssertEqual(flagged.catalogWireName, "🇺🇸 US Reality 01")
+        let flaggedHY2 = try fixtureHY2Node(name: "🇺🇸 US Reality 01 · hy2", server: "93.184.216.38")
+        let flaggedResidential = try fixtureVLESSNode(
+            name: "🇺🇸 Residential",
+            server: "93.184.216.39",
+            uuid: "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        )
+        let hUuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+        let admitted = ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-us", clientUuid: hUuid, exitBaseNames: ["🇺🇸 US Reality 01"]),
+            nodes: [flagged, flaggedHY2]
+        )
+        XCTAssertEqual(admitted?.exitBaseNames, ["🇺🇸 US Reality 01"])
+        if let admitted {
+            XCTAssertEqual(
+                ConfigPipeline.selectedHomeTunnelExit(
+                    selectedNodeName: flaggedHY2.name,
+                    tunnel: admitted,
+                    nodes: [flagged, flaggedHY2]
+                )?.catalogWireName,
+                "🇺🇸 US Reality 01"
+            )
+            XCTAssertEqual(
+                ConfigPipeline.selectedHomeTunnelExit(
+                    selectedNodeName: "🇺🇸 US Reality 01 · hy2",
+                    tunnel: admitted,
+                    nodes: [flagged, flaggedHY2]
+                )?.catalogWireName,
+                "🇺🇸 US Reality 01"
+            )
+        }
+        // Stripped name must not match a flag-prefixed raw catalog name.
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-us", clientUuid: hUuid, exitBaseNames: ["US Reality 01"]),
+            nodes: [flagged, flaggedHY2]
+        ))
+        // Stripped "Residential" from "🇺🇸 Residential" still collides with Tono-Home-Residential.
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-res", clientUuid: hUuid, exitBaseNames: ["🇺🇸 Residential"]),
+            nodes: [flagged, flaggedResidential]
+        ))
+    }
+
+    @MainActor
+    func testConnectingCatalogUpdateIgnoresUnrelatedCityAndTeardownClearsPendingFlag() async throws {
+        let storage = ConfigStorage.shared
+        let savedFiles = ["regions.json", "rules.json", "config.json"].map { name in
+            let url = storage.appSupportDirectory.appendingPathComponent(name)
+            return (url, try? Data(contentsOf: url))
+        }
+        let defaults = AppProfile.defaults
+        let savedSelection = defaults.object(forKey: SettingsKey.selectedProxyTargetName)
+        defer {
+            defaults.set(savedSelection, forKey: SettingsKey.selectedProxyTargetName)
+            for (url, data) in savedFiles {
+                if let data { try? storage.writeSensitive(data, to: url) }
+                else { try? FileManager.default.removeItem(at: url) }
+            }
+            ManagedExitCatalogOwnership.purge()
+        }
+
+        let owner = "connecting-catalog-owner"
+        ManagedExitCatalogOwnership.adopt(owner)
+        let app = AppState()
+        let mesa = try fixtureVLESSNode(name: "🇺🇸 US Reality 01", server: "203.0.114.10")
+        let tokyo = try fixtureVLESSNode(
+            name: "🇯🇵 Japan Reality 01",
+            server: "203.0.114.11",
+            uuid: "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        )
+
+        func makeCatalog(revision: Int, nodes: [ProxyNode], clientUuid: String) throws -> ManagedExitCatalogCache {
+            let body = try nodes.map { node in
+                var named = node
+                named.name = node.catalogWireName
+                return try ConfigPipeline.ownedNodeYAML(named)
+            }.joined()
+            let yaml = "proxies:\n" + body
+            let sha = Data(SHA256.hash(data: Data(yaml.utf8))).base64EncodedString()
+                .replacingOccurrences(of: "=", with: "")
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+            let routing = TonoExitCatalogRouting(
+                homeTunnel: .init(
+                    homeExitId: "he-flag",
+                    clientUuid: clientUuid,
+                    exitBaseNames: [mesa.catalogWireName]
+                )
+            )
+            return ManagedExitCatalogCache(
+                revision: revision,
+                yaml: yaml,
+                sha256: sha,
+                updatedAt: nil,
+                routing: routing,
+                routingDigestVersion: 2,
+                routingSha256: try AppState.catalogRoutingDigestV2(routing: routing),
+                owner: owner
+            )
+        }
+
+        try await app.installManagedExitCatalog(
+            try makeCatalog(revision: 1, nodes: [mesa], clientUuid: "11111111-2222-4333-8444-555555555555"),
+            persistCache: false,
+            allowRuntimeTransition: false
+        )
+        XCTAssertTrue(app.applyProxySelection(mesa.name))
+        app.isConnecting = true
+
+        // Adding an unrelated city while connecting must not set managedCatalogReloadPending.
+        try await app.installManagedExitCatalog(
+            try makeCatalog(revision: 2, nodes: [mesa, tokyo], clientUuid: "11111111-2222-4333-8444-555555555555"),
+            persistCache: false,
+            allowRuntimeTransition: true
+        )
+        XCTAssertFalse(app.managedCatalogReloadPending)
+
+        // Rotating the homeTunnel credential while connecting must set managedCatalogReloadPending.
+        try await app.installManagedExitCatalog(
+            try makeCatalog(revision: 3, nodes: [mesa, tokyo], clientUuid: "22222222-3333-4444-8555-666666666666"),
+            persistCache: false,
+            allowRuntimeTransition: true
+        )
+        XCTAssertTrue(app.managedCatalogReloadPending)
+
+        // Teardown / reset must clear any deferred reload flag before the next session.
+        app.prepareTeardownState(releaseKillSwitch: false)
+        XCTAssertFalse(app.managedCatalogReloadPending)
+        app.managedCatalogReloadPending = true
+        app.resetReleasedSessionHistory()
+        XCTAssertFalse(app.managedCatalogReloadPending)
+
+        // Baseline captured at Core config build ignores unrelated cities even when stale pending was set.
+        let r3Exits = AppState.homeTunnelExits(for: app.managedCatalogRouting?.homeTunnel, in: [mesa, tokyo])
+        app.connectingCatalogBaseline = AppState.CatalogRuntimeBaseline(
+            selectedNodeName: mesa.name,
+            selectedNode: mesa,
+            homeNode: mesa,
+            homeTunnel: app.managedCatalogRouting?.homeTunnel,
+            homeTunnelExits: r3Exits,
+            routingToken: app.managedCatalogRoutingToken
+        )
+        app.isConnected = false
+        app.isConnecting = true
+        app.managedCatalogReloadPending = true
+        let seoul = try fixtureVLESSNode(
+            name: "🇰🇷 Korea Reality 01",
+            server: "203.0.114.12",
+            uuid: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        )
+        try await app.installManagedExitCatalog(
+            try makeCatalog(revision: 4, nodes: [mesa, tokyo, seoul], clientUuid: "22222222-3333-4444-8555-666666666666"),
+            persistCache: false,
+            allowRuntimeTransition: true
+        )
+        XCTAssertFalse(app.managedCatalogReloadPending)
     }
 }

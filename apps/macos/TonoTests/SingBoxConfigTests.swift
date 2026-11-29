@@ -1530,4 +1530,82 @@ final class SingBoxConfigTests: XCTestCase {
         leakedExit["outbounds"] = leakedOutbounds
         XCTAssertFalse(ThreeTierRoutingContract.admits(leakedExit))
     }
+
+    func testHomeTunnelCompilesFlagPrefixedYAMLNodeAndStripsTagForSingBoxCheck() throws {
+        let rawName = "🇺🇸 US Reality 01"
+        let yaml = """
+        proxies:
+          - name: \(rawName)
+            type: vless
+            server: 93.184.216.34
+            port: 443
+            uuid: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+            tls: true
+            sni: www.microsoft.com
+            flow: xtls-rprx-vision
+            network: tcp
+            reality-opts:
+              public-key: "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"
+              short-id: "0123456789abcdef"
+        """
+        let parsedNodes = ConfigParser.parseSubscription(yaml)
+        let flagged = try XCTUnwrap(parsedNodes.first)
+        XCTAssertEqual(flagged.name, "US Reality 01")
+        XCTAssertEqual(flagged.catalogWireName, rawName)
+
+        let tunnel = TonoExitCatalogHomeTunnel(
+            homeExitId: "exit-flag",
+            clientUuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            exitBaseNames: [rawName]
+        )
+        let overlay = ConfigPipeline.OverlayConfig(
+            mixedPort: 29190,
+            externalController: "127.0.0.1:29191",
+            secret: secret,
+            tunEnabled: true,
+            selectedNodeName: flagged.name,
+            claudeHomeTunnel: tunnel
+        )
+        let stableResult = try ConfigPipeline.buildSingBoxRuntime(
+            overlay: overlay,
+            nodes: parsedNodes,
+            directPlan: nil
+        )
+        let threeTierResult = try ConfigPipeline.buildThreeTierSingBoxRuntime(
+            overlay: overlay,
+            nodes: parsedNodes,
+            physicalInterface: "en0",
+            variant: .threeTier
+        )
+        let threeTierDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: threeTierResult.runtimeJSON) as? [String: Any])
+        XCTAssertTrue(ThreeTierRoutingContract.admits(threeTierDoc))
+
+        let stableDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: stableResult.runtimeJSON) as? [String: Any])
+        for doc in [stableDoc, threeTierDoc] {
+            let outbounds = try XCTUnwrap(doc["outbounds"] as? [[String: Any]])
+            XCTAssertTrue(outbounds.contains { $0["tag"] as? String == "US Reality 01" })
+            XCTAssertTrue(outbounds.contains { $0["tag"] as? String == "Tono-Home-US Reality 01" })
+        }
+
+        let singBoxBinary = try XCTUnwrap(CoreRuntimeManager().findBinary(), "the packaged sing-box is part of the app")
+        let checkDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tono-flag-tunnel-check-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: checkDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: checkDir) }
+
+        for (index, data) in [stableResult.runtimeJSON, threeTierResult.runtimeJSON].enumerated() {
+            let path = checkDir.appendingPathComponent("config-\(index).json")
+            try data.write(to: path)
+            let process = Process()
+            process.executableURL = singBoxBinary
+            process.arguments = ["check", "-D", checkDir.path, "-c", path.path]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            try process.run()
+            process.waitUntilExit()
+            let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            XCTAssertEqual(process.terminationStatus, 0, "sing-box check failed for flagged doc \(index): \(text)")
+        }
+    }
 }

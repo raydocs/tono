@@ -702,6 +702,15 @@ pub(crate) async fn ensure_protection_resync(state: &Arc<TonoState>, app: &AppHa
 /// the UI from claiming a barrier the Service already retired. Exits when the state is left;
 /// a generation move during an in-flight read defers to the next tick instead of folding
 /// stale evidence.
+pub(super) fn snapshot_proves_core_stopped(
+    snapshot: &tono_service_protocol::ServiceStatusSnapshot,
+) -> bool {
+    !snapshot.is_active
+        && snapshot.core_pid.is_none()
+        && !snapshot.desired_state_unknown
+        && !snapshot.desired_core_should_be_running
+}
+
 async fn protection_resync_loop(state: Arc<TonoState>, app: AppHandle) {
     let mut interval = tokio::time::interval(PROTECTION_RESYNC_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -710,15 +719,55 @@ async fn protection_resync_loop(state: Arc<TonoState>, app: AppHandle) {
     interval.tick().await;
     loop {
         interval.tick().await;
-        let generation = {
+        let (generation, needs_core_stop) = {
             let inner = state.lock().await;
             if !protection_resync_watches(inner.fsm.status()) {
                 // Left idle Protected Offline (Connected, a new attempt, a release): its owner
                 // retires this task; nothing here may outlive the state that justified it.
                 return;
             }
-            inner.connect_generation
+            (inner.connect_generation, inner.pending_core_stop_reconciliation)
         };
+        if needs_core_stop {
+            let snapshot = service::tono_service_status_snapshot().await.ok();
+            if snapshot.as_ref().is_some_and(snapshot_proves_core_stopped) {
+                let mut inner = state.lock().await;
+                if inner.connect_generation == generation {
+                    inner.pending_core_stop_reconciliation = false;
+                    logging!(info, Type::Service, "Tono: Service 状态已证明严格模式旧核心已停止");
+                }
+            } else {
+                let _release_guard = state.begin_privileged_release().await;
+                let still_pending = {
+                    let inner = state.lock().await;
+                    inner.connect_generation == generation
+                        && inner.pending_core_stop_reconciliation
+                        && protection_resync_watches(inner.fsm.status())
+                };
+                if still_pending {
+                    match service::tono_stop_core(false).await {
+                        Ok(()) => {
+                            let mut inner = state.lock().await;
+                            if inner.connect_generation == generation {
+                                inner.pending_core_stop_reconciliation = false;
+                                logging!(
+                                    info,
+                                    Type::Service,
+                                    "Tono: 保护同步循环已成功停止严格模式旧核心"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            logging!(
+                                warn,
+                                Type::Service,
+                                "Tono: 保护同步循环重试停止严格模式旧核心失败，保持严格拦截并在下周期重试: {error:#}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let kill_switch = service::tono_service_status_snapshot()
             .await
             .ok()
@@ -735,6 +784,17 @@ async fn protection_resync_loop(state: Arc<TonoState>, app: AppHandle) {
         }
         let previous_kill_switch = inner.kill_switch.clone();
         let previous_status = inner.fsm.status().clone();
+        if inner.pending_core_stop_reconciliation {
+            if let Some(status) = kill_switch.filter(|status| status.wanted) {
+                commands::quit::apply_service_kill_switch(&mut inner, Some(status));
+                if inner.kill_switch != previous_kill_switch
+                    || inner.fsm.status() != &previous_status
+                {
+                    commands::emit_status(&app, &commands::status_of(&inner));
+                }
+            }
+            continue;
+        }
         let service_disarmed = matches!(&kill_switch, Some(status) if !status.wanted);
         let reconnect_after_release = kill_switch
             .as_ref()
@@ -840,6 +900,62 @@ mod protection_resync_tests {
             "the Service proved the barrier gone; the armed latch must clear"
         );
         assert_eq!(inner.fsm.status().ui_state(), UiState::NotConnected);
+    }
+
+    fn stopped_test_snapshot() -> tono_service_protocol::ServiceStatusSnapshot {
+        tono_service_protocol::ServiceStatusSnapshot {
+            snapshot_generation: 1,
+            active_operation: None,
+            is_active: false,
+            active_generation: None,
+            service_state: tono_service_protocol::ServiceLifecycleState::Running,
+            core_pid: None,
+            core_generation: 0,
+            core_started_at: None,
+            last_core_exit_reason: None,
+            restart_count: 0,
+            last_recovery_at: None,
+            desired_core_should_be_running: false,
+            desired_generation: 0,
+            desired_updated_at: 0,
+            desired_state_unknown: false,
+            macos_kill_switch_wanted: false,
+            macos_kill_switch_live: false,
+            macos_kill_switch_mode: Default::default(),
+            kill_switch: None,
+            network_events: Default::default(),
+            update_attempt_pending: None,
+            release_generation: None,
+            kill_switch_held_by_another_user: false,
+            ai_hold_retained: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_proves_core_stopped_and_generation_retire_clears_reconcile_flag() {
+        let mut snap = stopped_test_snapshot();
+        assert!(snapshot_proves_core_stopped(&snap));
+
+        snap.is_active = true;
+        assert!(!snapshot_proves_core_stopped(&snap));
+        snap.is_active = false;
+
+        snap.core_pid = Some(42);
+        assert!(!snapshot_proves_core_stopped(&snap));
+        snap.core_pid = None;
+
+        snap.desired_core_should_be_running = true;
+        assert!(!snapshot_proves_core_stopped(&snap));
+        snap.desired_core_should_be_running = false;
+
+        snap.desired_state_unknown = true;
+        assert!(!snapshot_proves_core_stopped(&snap));
+
+        let state = TonoState::for_test();
+        let mut inner = state.lock().await;
+        inner.pending_core_stop_reconciliation = true;
+        inner.retire_connection_generation(false);
+        assert!(!inner.pending_core_stop_reconciliation);
     }
 }
 

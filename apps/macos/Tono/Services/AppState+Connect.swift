@@ -139,6 +139,9 @@ extension AppState {
                 }
                 self.lastClassifiedFailure = nil
                 self.isConnecting = true
+                self.managedCatalogReloadPending = false
+                self.catalogApplyDeferralCount = 0
+                self.connectingCatalogBaseline = nil
                 self.errorMessage = nil
                 // Any fresh connect attempt is user-visible intent to try again; the
                 // reconnect loop re-pauses if the same user-action failure repeats.
@@ -302,6 +305,27 @@ extension AppState {
                 let runtimeNodes = self.importedExitNodes
                 let usesHomeBootstrap = AppProfile.homeExitEnabled && self.tonoTransport != nil
                 let trafficPolicy = self.managedTrafficPolicy
+                let baselineCloudNodes = self.proxyRegions
+                    .filter { $0.id != "custom" }
+                    .flatMap(\.nodes)
+                let baselineHomeNode = self.resolvedHomeNode(
+                    selectedNodeName: selectedExitName,
+                    homeTunnel: self.managedCatalogRouting?.homeTunnel,
+                    homeProxy: self.managedCatalogRouting?.homeProxy,
+                    in: baselineCloudNodes
+                )
+                self.connectingCatalogBaseline = CatalogRuntimeBaseline(
+                    selectedNodeName: selectedExit?.name,
+                    selectedNode: selectedExit,
+                    homeNode: baselineHomeNode,
+                    homeTunnel: self.managedCatalogRouting?.homeTunnel,
+                    homeTunnelExits: Self.homeTunnelExits(
+                        for: self.managedCatalogRouting?.homeTunnel,
+                        in: baselineCloudNodes
+                    ),
+                    routingToken: self.managedCatalogRoutingToken
+                )
+                self.managedCatalogReloadPending = false
 
                 do {
                     guard let networkService =
@@ -920,6 +944,9 @@ extension AppState {
         protectedReconnectNextAttemptAt = nil
         resumeProtectionAfterWake = false
         autoConnectRequested = false
+        managedCatalogReloadPending = false
+        catalogApplyDeferralCount = 0
+        connectingCatalogBaseline = nil
         connectionStartedAt = nil
         connectionStageStartedAt = nil
         completedConnectionStages = []
@@ -1159,6 +1186,8 @@ extension AppState {
         self.lastManagedDirectActivity = nil
         self.pinRefreshDeferralCount = 0
         self.catalogApplyDeferralCount = 0
+        self.managedCatalogReloadPending = false
+        self.connectingCatalogBaseline = nil
         self.connectionCoordinator.networkEnvironmentTask?.cancel()
         self.connectionCoordinator.networkEnvironmentTask = nil
         self.networkInfoTask?.cancel()
@@ -1667,8 +1696,10 @@ extension AppState {
             scheduleBackgroundOptionalPolicy()
         }
         startCoreMonitor()
+        self.connectingCatalogBaseline = nil
         if managedCatalogReloadPending {
             applyManagedCatalogToRuntime()
+            guard isConnected else { return true }
         }
         let port = config.externalController.split(separator: ":").last.flatMap { Int($0) } ?? 9090
 
@@ -2780,6 +2811,9 @@ extension AppState {
         self.connectionCoordinator.sleepRestrictTask = nil
         resumeProtectionAfterWake = false
         autoConnectRequested = false
+        managedCatalogReloadPending = false
+        catalogApplyDeferralCount = 0
+        connectingCatalogBaseline = nil
         connectionStartedAt = nil
         connectionStageStartedAt = nil
         completedConnectionStages = []
