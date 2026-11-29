@@ -8736,12 +8736,60 @@ nonisolated enum ThreeTierRoutingContract {
             && admitsHomeTunnelOutbounds(outbounds, requirePresent: true)
     }
 
+    private static func isHyphenatedUUID(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard bytes.count == 36 else { return false }
+        for (index, byte) in bytes.enumerated() {
+            switch index {
+            case 8, 13, 18, 23:
+                if byte != 0x2D { return false }
+            default:
+                let isHex = (0x30...0x39).contains(byte)
+                    || (0x41...0x46).contains(byte)
+                    || (0x61...0x66).contains(byte)
+                if !isHex { return false }
+            }
+        }
+        return true
+    }
+
+    private static func isJSONTrue(_ value: Any?) -> Bool {
+        guard let flag = value as? Bool, flag,
+              let num = value as? NSNumber else {
+            return false
+        }
+        return CFGetTypeID(num) == CFBooleanGetTypeID()
+    }
+
+    private static func validRealityTLS(_ tls: [String: Any]) -> Bool {
+        guard Set(tls.keys) == ["enabled", "server_name", "utls", "reality"],
+              isJSONTrue(tls["enabled"]),
+              let sni = tls["server_name"] as? String, !sni.isEmpty,
+              let utls = tls["utls"] as? [String: Any],
+              Set(utls.keys) == ["enabled", "fingerprint"],
+              isJSONTrue(utls["enabled"]),
+              utls["fingerprint"] as? String == "chrome",
+              let reality = tls["reality"] as? [String: Any],
+              Set(reality.keys) == ["enabled", "public_key", "short_id"],
+              isJSONTrue(reality["enabled"]),
+              let publicKey = reality["public_key"] as? String, !publicKey.isEmpty,
+              let shortID = reality["short_id"] as? String, !shortID.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     static func admitsHomeTunnelOutbounds(_ outbounds: [[String: Any]], requirePresent: Bool = false) -> Bool {
         let tags = outbounds.compactMap { $0["tag"] as? String }
         guard tags.count == outbounds.count, Set(tags).count == tags.count else { return false }
-        let hasHomeSelector = outbounds.contains {
-            $0["tag"] as? String == "Tono-Home-Residential" && $0["type"] as? String == "selector"
+        let homeResidentialMatches = outbounds.filter { $0["tag"] as? String == "Tono-Home-Residential" }
+        if homeResidentialMatches.contains(where: {
+            let type = $0["type"] as? String
+            return type != "selector" && type != "socks"
+        }) {
+            return false
         }
+        let hasHomeSelector = homeResidentialMatches.contains { $0["type"] as? String == "selector" }
         let homePrefixed = outbounds.filter {
             let tag = $0["tag"] as? String ?? ""
             return tag.hasPrefix("Tono-Home-") && tag != "Tono-Home-Residential"
@@ -8750,13 +8798,11 @@ nonisolated enum ThreeTierRoutingContract {
             return !requirePresent
         }
         guard !outbounds.contains(where: { $0["type"] as? String == "socks" }) else { return false }
-        let homeSelectors = outbounds.filter { $0["tag"] as? String == "Tono-Home-Residential" }
+        let homeSelectors = homeResidentialMatches
         guard homeSelectors.count == 1, let homeSel = homeSelectors.first,
               Set(homeSel.keys) == ["type", "tag", "outbounds", "default", "interrupt_exist_connections"],
               homeSel["type"] as? String == "selector",
-              homeSel["interrupt_exist_connections"] as? Bool == true,
-              let interruptNum = homeSel["interrupt_exist_connections"] as? NSNumber,
-              CFGetTypeID(interruptNum) == CFBooleanGetTypeID(),
+              isJSONTrue(homeSel["interrupt_exist_connections"]),
               let homeChoices = homeSel["outbounds"] as? [String],
               !homeChoices.isEmpty,
               Set(homeChoices).count == homeChoices.count,
@@ -8771,7 +8817,16 @@ nonisolated enum ThreeTierRoutingContract {
         else { return false }
         guard exitChoices.allSatisfy({ !($0.hasPrefix("Tono-Home-")) }) else { return false }
 
+        var cloudVlessUUIDs: Set<String> = []
+        for outbound in outbounds where outbound["type"] as? String == "vless" {
+            let tag = outbound["tag"] as? String ?? ""
+            guard !tag.hasPrefix("Tono-Home-") else { continue }
+            guard let uuid = outbound["uuid"] as? String, !uuid.isEmpty else { return false }
+            cloudVlessUUIDs.insert(uuid.lowercased())
+        }
+
         let allowedKeys: Set<String> = ["type", "tag", "server", "server_port", "uuid", "network", "tls", "flow"]
+        var expectedHomeUUID: String?
         for homeTag in homeChoices {
             guard homeTag.hasPrefix("Tono-Home-"), homeTag != "Tono-Home-Residential",
                   !exitChoices.contains(homeTag) else { return false }
@@ -8785,15 +8840,24 @@ nonisolated enum ThreeTierRoutingContract {
                   homeOut["type"] as? String == "vless",
                   homeOut["network"] as? String == "tcp",
                   baseOut["type"] as? String == "vless",
-                  let hUuid = homeOut["uuid"] as? String, hUuid.count == 36, UUID(uuidString: hUuid) != nil,
-                  let uUuid = baseOut["uuid"] as? String, hUuid.lowercased() != uUuid.lowercased(),
-                  let srv = baseOut["server"] as? String, publicIPv4(srv),
+                  let hUuid = homeOut["uuid"] as? String, isHyphenatedUUID(hUuid),
+                  let uUuid = baseOut["uuid"] as? String,
+                  !uUuid.isEmpty else { return false }
+            let lowerHomeUUID = hUuid.lowercased()
+            guard lowerHomeUUID != uUuid.lowercased(),
+                  !cloudVlessUUIDs.contains(lowerHomeUUID) else { return false }
+            if let expectedHomeUUID {
+                guard lowerHomeUUID == expectedHomeUUID else { return false }
+            } else {
+                expectedHomeUUID = lowerHomeUUID
+            }
+            guard let srv = baseOut["server"] as? String, publicIPv4(srv),
                   homeOut["server"] as? String == srv,
                   let port = baseOut["server_port"] as? Int, (1...65535).contains(port),
                   let portNum = baseOut["server_port"] as? NSNumber, CFGetTypeID(portNum) != CFBooleanGetTypeID(),
                   homeOut["server_port"] as? Int == port,
                   let hPortNum = homeOut["server_port"] as? NSNumber, CFGetTypeID(hPortNum) != CFBooleanGetTypeID(),
-                  let baseTls = baseOut["tls"] as? [String: Any],
+                  let baseTls = baseOut["tls"] as? [String: Any], validRealityTLS(baseTls),
                   let homeTls = homeOut["tls"] as? [String: Any],
                   NSDictionary(dictionary: homeTls).isEqual(to: baseTls),
                   (homeOut["flow"] == nil && baseOut["flow"] == nil)

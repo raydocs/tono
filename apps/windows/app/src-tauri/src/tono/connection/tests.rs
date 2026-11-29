@@ -3284,3 +3284,30 @@ fn signed_policy_allows_arbitrary_non_protected_direct_suffix() {
     assert!(trusted.web_suffix_rules.contains(&("gov-fixture.example.org".to_string(), 443)));
     assert!(!trusted.web_suffix_rules.iter().any(|(h, _)| h == "claude.ai"));
 }
+
+#[test]
+fn hot_switch_requires_cold_when_sing_box_endpoint_ips_change() {
+    use super::switch::hot_switch_requires_cold_for_tun_exclusions;
+    use tono_service_protocol::{ProxyEndpoint, ProxyProtocol};
+
+    let a = ProxyEndpoint { ip: "198.51.100.1".into(), port: 443, protocol: ProxyProtocol::Tcp };
+    let b = ProxyEndpoint { ip: "198.51.100.2".into(), port: 443, protocol: ProxyProtocol::Tcp };
+    let h = ProxyEndpoint { ip: "203.0.113.9".into(), port: 443, protocol: ProxyProtocol::Tcp };
+    let a_alt_port = ProxyEndpoint { ip: "198.51.100.1".into(), port: 8443, protocol: ProxyProtocol::Tcp };
+
+    assert!(hot_switch_requires_cold_for_tun_exclusions(
+        true,
+        &[a.clone(), h.clone()],
+        &[b.clone(), h.clone()],
+    ));
+    assert!(!hot_switch_requires_cold_for_tun_exclusions(
+        true,
+        &[a.clone(), h.clone()],
+        &[h.clone(), a_alt_port],
+    ));
+    assert!(!hot_switch_requires_cold_for_tun_exclusions(
+        false,
+        &[a, h.clone()],
+        &[b, h],
+    ));
+}

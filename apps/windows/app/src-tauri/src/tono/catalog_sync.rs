@@ -326,19 +326,42 @@ pub fn install_and_persist(
     }
 }
 
-async fn accepts_node_home(state: &Arc<TonoState>) -> bool {
-    let installation_id = { state.lock().await.installation_id.clone() };
-    if !connection::prefers_sing_box(&installation_id) {
+pub(crate) fn resolve_node_home_capability(
+    prefers_sing_box: bool,
+    image_authenticated: bool,
+    probed_service_support: Option<bool>,
+    last_confirmed: &mut Option<bool>,
+) -> bool {
+    if !prefers_sing_box || !image_authenticated {
         return false;
     }
-    matches!(
-        tokio::time::timeout(Duration::from_secs(2), tono_service_protocol::get_version()).await,
-        Ok(Ok(response))
-            if response.code == 0
-                && response
-                    .data
-                    .as_ref()
-                    .is_some_and(tono_service_protocol::ProtocolInfo::supports_node_home)
+    if let Some(supported) = probed_service_support {
+        *last_confirmed = Some(supported);
+        return supported;
+    }
+    last_confirmed.unwrap_or(false)
+}
+
+async fn accepts_node_home(state: &Arc<TonoState>) -> bool {
+    let installation_id = { state.lock().await.installation_id.clone() };
+    if !connection::prefers_sing_box(&installation_id)
+        || !connection::sing_box_image_is_authenticated().await
+    {
+        return false;
+    }
+    let probed = match tokio::time::timeout(Duration::from_secs(2), tono_service_protocol::get_version()).await {
+        Ok(Ok(response)) if response.code == 0 => response
+            .data
+            .as_ref()
+            .map(tono_service_protocol::ProtocolInfo::supports_node_home),
+        _ => None,
+    };
+    let mut inner = state.lock().await;
+    resolve_node_home_capability(
+        true,
+        true,
+        probed,
+        &mut inner.node_home_service_supported,
     )
 }
 
@@ -1570,5 +1593,31 @@ mod tests {
         let err = install_and_persist(&effect.tracker, &cache, &catalog(4)).unwrap_err();
         assert_eq!(err, CatalogError::StaleRevision);
         assert_eq!(effect.tracker.current_revision(), 5);
+    }
+
+    #[test]
+    fn resolve_node_home_capability_requires_authenticated_sing_box_and_preserves_last_service_answer() {
+        let mut confirmed = None;
+        // Transient probe timeout before any confirmation -> false.
+        assert!(!super::resolve_node_home_capability(true, true, None, &mut confirmed));
+        assert_eq!(confirmed, None);
+
+        // Answered Service < rev 25 -> false and remembered.
+        assert!(!super::resolve_node_home_capability(true, true, Some(false), &mut confirmed));
+        assert_eq!(confirmed, Some(false));
+        assert!(!super::resolve_node_home_capability(true, true, None, &mut confirmed));
+
+        // Answered Service >= rev 25 -> true and preserved across transient None probes.
+        assert!(super::resolve_node_home_capability(true, true, Some(true), &mut confirmed));
+        assert_eq!(confirmed, Some(true));
+        assert!(super::resolve_node_home_capability(true, true, None, &mut confirmed));
+
+        // Unauthenticated sing-box image or Mihomo preference refuses node-home immediately.
+        assert!(!super::resolve_node_home_capability(true, false, Some(true), &mut confirmed));
+        assert!(!super::resolve_node_home_capability(false, true, Some(true), &mut confirmed));
+
+        // Explicitly answered downgrade updates confirmation back to false.
+        assert!(!super::resolve_node_home_capability(true, true, Some(false), &mut confirmed));
+        assert_eq!(confirmed, Some(false));
     }
 }

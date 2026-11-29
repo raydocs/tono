@@ -305,6 +305,9 @@ pub struct TonoInner {
     /// adopted sign-in whose commit task waits for its session to be durable.
     pub session_marker: crate::tono::credentials::SessionMarker,
     pub installation_id: String,
+    /// Last answered Service capability for node-side residential routing (`Some(true/false)`),
+    /// preserved across transient IPC timeouts so `X-Tono-Accept` does not flap.
+    pub node_home_service_supported: Option<bool>,
     /// The core this connect armed. DIRECT in-place reload is mihomo-only.
     pub sing_box_core: bool,
     /// Captured connect-time routing contract, never a live preference read.
@@ -922,6 +925,7 @@ impl TonoState {
                 sign_in_recovery: Default::default(),
                 session_marker: Default::default(),
                 installation_id,
+                node_home_service_supported: None,
                 sing_box_core: false,
                 session_mode: DesktopSessionMode::Stable,
                 catalog_tracker: CatalogTracker::new(),

@@ -268,7 +268,8 @@ actor TonoAPIClient {
     /// customer timeline. The account session opens it (`admit`) only while a
     /// verified account is ready and the timeline switch is on.
     nonisolated let controlPlanePathTimeline: ControlPlanePathTimeline
-    private let nodeHomeAcceptProvider: @Sendable () -> Bool
+    private let nodeHomeCapabilityProbe: @Sendable () -> Bool?
+    private var confirmedNodeHomeAccept: Bool?
 
     init(
         baseURL: URL = TonoAPIClient.configuredBaseURL(),
@@ -281,15 +282,20 @@ actor TonoAPIClient {
         controlPlanePathTimeline: ControlPlanePathTimeline = ControlPlanePathTimeline(),
         relayOnly: (@Sendable () -> Bool)? = nil,
         systemHeadBudget: TimeInterval = ControlPlanePath.systemHeadBudget,
-        nodeHomeAcceptProvider: (@Sendable () -> Bool)? = nil
+        nodeHomeAcceptProvider: (@Sendable () -> Bool)? = nil,
+        nodeHomeCapabilityProbe: (@Sendable () -> Bool?)? = nil
     ) {
         self.baseURL = baseURL
         self.systemHeadBudget = systemHeadBudget
         self.keychain = keychain
         self.offlineGate = offlineGate
         self.controlPlanePathTimeline = controlPlanePathTimeline
-        self.nodeHomeAcceptProvider = nodeHomeAcceptProvider ?? {
-            HelperProtocolVersion.supportsNodeHome(HelperManager.currentVersion())
+        if let nodeHomeAcceptProvider {
+            self.nodeHomeCapabilityProbe = { nodeHomeAcceptProvider() }
+        } else if let nodeHomeCapabilityProbe {
+            self.nodeHomeCapabilityProbe = nodeHomeCapabilityProbe
+        } else {
+            self.nodeHomeCapabilityProbe = { HelperManager.probeNodeHomeSupport() }
         }
         let urlSession = session ?? URLSession(
             configuration: Self.controlPlaneSessionConfiguration(),
@@ -438,7 +444,14 @@ actor TonoAPIClient {
     func me() async throws -> TonoMeResponse { try await authorizedRequest("me", method: "GET") }
     func devices() async throws -> TonoDevicesResponse { try await authorizedRequest("devices", method: "GET") }
     func exitCatalog() async throws -> TonoExitCatalogResponse {
-        let accept = nodeHomeAcceptProvider() ? "hy2, node-home" : "hy2"
+        let supportsNodeHome: Bool
+        if let probed = nodeHomeCapabilityProbe() {
+            confirmedNodeHomeAccept = probed
+            supportsNodeHome = probed
+        } else {
+            supportsNodeHome = confirmedNodeHomeAccept ?? false
+        }
+        let accept = supportsNodeHome ? "hy2, node-home" : "hy2"
         return try await authorizedRequest(
             "exit-catalog",
             method: "GET",

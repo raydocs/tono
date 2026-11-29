@@ -242,9 +242,9 @@ nonisolated extension ConfigPipeline {
                                   "username": homeSocks.username, "password": homeSocks.password,
                                   "network": "tcp", "detour": exitGroupName])
             }
-            if let home {
-                outbounds.append(["type": "selector", "tag": claudeHomeGroupName, "outbounds": [home], "default": home])
-            }
+        }
+        if let home {
+            outbounds.append(["type": "selector", "tag": claudeHomeGroupName, "outbounds": [home], "default": home])
         }
         if let plan {
             // No automatic direct-to-exit fallback or request replay.

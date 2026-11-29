@@ -757,6 +757,16 @@ pub(super) async fn apply_cloud_policy(
         return Ok(None);
     }
 
+    if home_tunnel.is_some() {
+        skip_optional_direct_policy(
+            state,
+            generation,
+            "optional Mihomo DIRECT reload refused while node-side residential routing is active".to_string(),
+        )
+        .await;
+        return Ok(None);
+    }
+
     // Build the staged bundle before the irreversible bracket. The controller secret and ports
     // stay byte-identical: this is an in-place reload, not a replacement Core generation.
     ensure_fresh(state, generation).await?;

@@ -44,6 +44,14 @@ pub(super) async fn prove_sing_box_image(mihomo_path: &Path) -> SingBoxImage {
     SingBoxImage { binary, proof }
 }
 
+pub(crate) async fn sing_box_image_is_authenticated() -> bool {
+    let Ok(mihomo_path) = crate::core::service::tono_core_binary_path().await else {
+        return false;
+    };
+    let image = prove_sing_box_image(&mihomo_path).await;
+    matches!(image.proof, SingBoxBinaryProof::Authenticated)
+}
+
 pub(super) struct PreparedCore {
     pub document: String,
     pub core_path: PathBuf,

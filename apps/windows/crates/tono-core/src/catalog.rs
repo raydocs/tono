@@ -196,7 +196,10 @@ fn keep_home_tunnel(
         && uuid_bytes[13] == b'-'
         && uuid_bytes[18] == b'-'
         && uuid_bytes[23] == b'-'
-        && uuid::Uuid::parse_str(&tunnel.client_uuid).is_ok();
+        && uuid::Uuid::parse_str(&tunnel.client_uuid).is_ok()
+        && !nodes
+            .iter()
+            .any(|node| !node.is_hysteria2() && node.uuid.eq_ignore_ascii_case(&tunnel.client_uuid));
     let mut unique_bases = Vec::with_capacity(tunnel.exit_base_names.len());
     let mut seen_bases = std::collections::HashSet::with_capacity(tunnel.exit_base_names.len());
     let mut bases_ok = !tunnel.exit_base_names.is_empty();
@@ -442,10 +445,13 @@ pub fn validate_catalog(catalog: &ExitCatalogResponse) -> Result<Vec<ValidatedNo
         return Err(CatalogError::InvalidResponse);
     }
     let expected_routing = routing_digest_for_catalog(catalog)?;
-    if let Some(served) = &catalog.routing_sha256
-        && *served != expected_routing
-    {
-        return Err(CatalogError::InvalidResponse);
+    let requires_served_routing_digest = catalog.routing_digest_version == Some(2)
+        || catalog.routing.as_ref().is_some_and(|r| r.home_tunnel.is_some());
+    match catalog.routing_sha256.as_deref() {
+        Some(served) if served == expected_routing => {}
+        Some(_) => return Err(CatalogError::InvalidResponse),
+        None if requires_served_routing_digest => return Err(CatalogError::InvalidResponse),
+        None => {}
     }
     // 3. Parse and admit every node.
     let document: serde_yaml_ng::Value =
@@ -1692,6 +1698,29 @@ mod tests {
         let mut v1_catalog = catalog.clone();
         v1_catalog.routing_digest_version = None;
         assert_eq!(validate_catalog(&v1_catalog), Err(CatalogError::InvalidResponse));
+
+        // Missing served routingSha256 on v2 (with or without homeTunnel) fails closed.
+        let mut missing_v2_sha = catalog.clone();
+        missing_v2_sha.routing_sha256 = None;
+        assert_eq!(validate_catalog(&missing_v2_sha), Err(CatalogError::InvalidResponse));
+        let mut cloud_only_v2 = catalog_with_yaml(4, &yaml);
+        cloud_only_v2.routing_digest_version = Some(2);
+        cloud_only_v2.routing_sha256 = None;
+        assert_eq!(validate_catalog(&cloud_only_v2), Err(CatalogError::InvalidResponse));
+
+        // Reusing any catalog VLESS exit UUID as homeTunnel.client_uuid fails closed before persistence.
+        let mut reused_u_uuid = catalog.clone();
+        let r_reused = CatalogRouting {
+            home_tunnel: Some(CatalogHomeTunnel {
+                home_exit_id: "he-1".into(),
+                client_uuid: "9E107D9D-372B-4C81-8D2B-3F2D0A1B2C3D".into(),
+                exit_base_names: vec!["US Reality 01".into()],
+            }),
+            ..Default::default()
+        };
+        reused_u_uuid.routing_sha256 = Some(routing_digest_v2(Some(&r_reused)).unwrap());
+        reused_u_uuid.routing = Some(r_reused);
+        assert_eq!(validate_catalog(&reused_u_uuid), Err(CatalogError::InvalidResponse));
 
         // Empty exitBaseNames fails closed.
         let mut empty_bases = catalog.clone();

@@ -4092,6 +4092,72 @@ final class AccountSessionRequestTests: XCTestCase {
         }
     }
 
+    func testHelperProtocolVersionRejectsMalformedNodeHomeVersions() {
+        XCTAssertFalse(HelperProtocolVersion.supportsNodeHome(nil))
+        XCTAssertFalse(HelperProtocolVersion.supportsNodeHome("4.52.79"))
+        XCTAssertFalse(HelperProtocolVersion.supportsNodeHome("4.52.invalid.80"))
+        XCTAssertFalse(HelperProtocolVersion.supportsNodeHome("4.52..80"))
+        XCTAssertFalse(HelperProtocolVersion.supportsNodeHome("+4.52.80"))
+        XCTAssertFalse(HelperProtocolVersion.supportsNodeHome("4.52"))
+        XCTAssertTrue(HelperProtocolVersion.supportsNodeHome("4.52.80"))
+        XCTAssertTrue(HelperProtocolVersion.supportsNodeHome("4.53.0"))
+        XCTAssertTrue(HelperProtocolVersion.supportsNodeHome("5.0.0"))
+    }
+
+    func testExitCatalogPreservesLastConfirmedNodeHomeCapabilityAcrossUnreachableProbes() async throws {
+        let host = "exit-catalog-node-home-probe-\(UUID().uuidString.lowercased()).invalid"
+        let (requests, continuation) = AsyncStream<HeldAccountProtocol>.makeStream()
+        HeldAccountProtocol.install(host) { continuation.yield($0) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HeldAccountProtocol.self]
+        let transport = URLSession(configuration: config)
+        let keychain = testKeychain(host)
+        let grantDir = Self.offlineGrantDirectory("exit-catalog-node-home-probe")
+        defer {
+            transport.invalidateAndCancel()
+            HeldAccountProtocol.remove(host)
+            try? keychain.remove(.refreshToken)
+            try? FileManager.default.removeItem(at: grantDir)
+        }
+
+        final class SequenceProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Bool?] = [nil, true, nil, false, nil]
+            func next() -> Bool? {
+                lock.lock(); defer { lock.unlock() }
+                return values.isEmpty ? nil : values.removeFirst()
+            }
+        }
+        let probe = SequenceProbe()
+        let api = TonoAPIClient(
+            baseURL: URL(string: "https://\(host)")!,
+            keychain: keychain,
+            session: transport,
+            offlineGate: OfflineGrantGate(directory: grantDir),
+            nodeHomeCapabilityProbe: { probe.next() }
+        )
+        let user = try JSONDecoder().decode(TonoUser.self, from: Data(Self.originalUser.utf8))
+        try await api.adopt(TonoAuthResponse(
+            accessToken: "test-access",
+            refreshToken: "test-refresh",
+            user: user,
+            device: nil,
+            enrollment: nil
+        ))
+
+        let expectedHeaders = ["hy2", "hy2, node-home", "hy2, node-home", "hy2", "hy2"]
+        for expectedHeader in expectedHeaders {
+            let fetch = Task { try await api.exitCatalog() }
+            let request = try await nextRequest(requests)
+            XCTAssertEqual(request.request.value(forHTTPHeaderField: "X-Tono-Accept"), expectedHeader)
+            request.respond(
+                status: 200,
+                body: #"{"revision":1,"yaml":"proxies: []","sha256":"abc","hy2AutoSwitch":false}"#
+            )
+            _ = try await fetch.value
+        }
+    }
+
 }
 
 /// Loopback connections a test keeps open until it ends.

@@ -116,6 +116,33 @@ final class ResidentialRoutingAdmissionTests: XCTestCase {
             version: 2,
             servedDigest: expected + "-tampered"
         ))
+        XCTAssertThrowsError(try AppState.verifiedCatalogRoutingToken(
+            routing: .init(homeTunnel: validTunnel),
+            version: 2,
+            servedDigest: nil
+        ))
+        XCTAssertThrowsError(try AppState.verifiedCatalogRoutingToken(
+            routing: .init(homeTunnel: validTunnel),
+            version: 2,
+            servedDigest: ""
+        ))
+    }
+
+    @MainActor
+    func testCatalogRoutingV2PreimagePreservesAndOrdersCanonicalUTF8Equivalents() throws {
+        let nfc = "Caf\u{00E9}"
+        let nfd = "Cafe\u{0301}"
+        let preimage = try AppState.catalogRoutingV2Preimage(routing: .init(
+            homeTunnel: .init(
+                homeExitId: "he-utf8",
+                clientUuid: "11111111-2222-4333-8444-555555555555",
+                exitBaseNames: [nfc, nfd, nfc]
+            )
+        ))
+        XCTAssertEqual(
+            preimage,
+            "v2\n\n\n\n\n\n\nhe-utf8\u{001F}11111111-2222-4333-8444-555555555555\u{001F}\(nfd),\(nfc)"
+        )
     }
 
     private func fixtureVLESSNode(name: String, server: String, port: Int = 443, uuid: String = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") throws -> ProxyNode {
@@ -155,8 +182,10 @@ final class ResidentialRoutingAdmissionTests: XCTestCase {
 
     func testValidatedHomeTunnelRejectsEmptyUnknownHY2OrReusedUUID() throws {
         let vless = try fixtureVLESSNode(name: "Exit One", server: "93.184.216.34")
+        let vlessTwoUUID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        let vlessTwo = try fixtureVLESSNode(name: "Exit Two", server: "93.184.216.35", uuid: vlessTwoUUID)
         let hy2 = try fixtureHY2Node(name: "Exit One · hy2", server: "93.184.216.34")
-        let nodes = [vless, hy2]
+        let nodes = [vless, vlessTwo, hy2]
         let hUuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
         XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
@@ -177,6 +206,10 @@ final class ResidentialRoutingAdmissionTests: XCTestCase {
         ))
         XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
             .init(homeExitId: "exit-1", clientUuid: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", exitBaseNames: ["Exit One"]),
+            nodes: nodes
+        ))
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-1", clientUuid: vlessTwoUUID.uppercased(), exitBaseNames: ["Exit One"]),
             nodes: nodes
         ))
         XCTAssertThrowsError(try ConfigPipeline.validateRequiredResidentialRouting(

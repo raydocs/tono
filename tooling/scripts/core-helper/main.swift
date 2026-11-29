@@ -1076,10 +1076,37 @@ func runOwnedRuntimeContractSelfTests() -> Bool {
             ["type": "socks", "tag": "Tono-Home-Residential-Legacy", "server": "203.0.113.60", "server_port": 11080,
              "version": "5", "username": "u", "password": "p", "network": "tcp", "detour": "Tono-Exit"],
         ]
-        guard ![badServer, badDetour, sameUUID, mixedExit, coexistingSocks].contains(where: {
+        var noRealityBase = pairedExit
+        var strippedTLS = baseVlessTLS
+        strippedTLS.removeValue(forKey: "reality")
+        noRealityBase["tls"] = strippedTLS
+        var noRealityHome = homeVless
+        noRealityHome["tls"] = strippedTLS
+        var noRealityDoc = tunnelThreeTier
+        noRealityDoc["outbounds"] = [noRealityBase, noRealityHome, exitSel, homeSel, graph["direct_outbound"] as! [String: Any]]
+
+        let secondExit: [String: Any] = [
+            "type": "vless", "tag": "Fixture Cloud Two", "server": "203.0.113.8", "server_port": 443,
+            "uuid": "33333333-3333-4333-8333-333333333333", "network": "tcp",
+            "tls": baseVlessTLS, "flow": "xtls-rprx-vision",
+        ]
+        var crossPairHome = homeVless
+        crossPairHome["uuid"] = secondExit["uuid"]
+        var crossPairDoc = tunnelThreeTier
+        crossPairDoc["outbounds"] = [
+            pairedExit, secondExit, crossPairHome,
+            ["type": "selector", "tag": "Tono-Exit", "outbounds": ["Fixture Cloud", "Fixture Cloud Two"], "default": "Fixture Cloud"],
+            homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+        var loneVlessStable = tunnelStable
+        var rogueHome = pairedExit
+        rogueHome["tag"] = "Tono-Home-Residential"
+        loneVlessStable["outbounds"] = [pairedExit, exitSel, rogueHome]
+        guard ![badServer, badDetour, sameUUID, mixedExit, coexistingSocks, noRealityDoc, crossPairDoc].contains(where: {
                   ThreeTierRoutingContract.admits($0) || ownedRuntimeConfigIsSafe(aiText($0))
               }),
-              !ownedRuntimeConfigIsSafe(aiText(orphanHome)) else { return false }
+              !ownedRuntimeConfigIsSafe(aiText(orphanHome)),
+              !ownedRuntimeConfigIsSafe(aiText(loneVlessStable)) else { return false }
     } catch { return false }
     return ownedRuntimeConfigIsSafe(valid)
         // DIRECT final is only legal inside the exact protected three-tier

@@ -875,6 +875,20 @@ nonisolated struct HelperManager {
         return value
     }
 
+    /// Distinguish an answered daemon version (or explicit rejection) from a
+    /// transient IPC/timeout failure so callers preserve the last confirmed
+    /// capability instead of flapping `X-Tono-Accept`.
+    static func probeNodeHomeSupport() -> Bool? {
+        switch probeDaemon() {
+        case .version(let value):
+            return HelperProtocolVersion.supportsNodeHome(value)
+        case .rejected:
+            return false
+        case .unreachable:
+            return nil
+        }
+    }
+
     private static func daemonRegisteredWithLaunchd() -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/launchctl")

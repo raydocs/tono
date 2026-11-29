@@ -83,9 +83,13 @@ nonisolated extension ConfigPipeline {
               UUID(uuidString: uuid) != nil else {
             return nil
         }
+        let cloudVlessUUIDs = Set(
+            nodes.filter { $0.type == .vless }.compactMap { $0.uuid?.lowercased() }
+        )
+        guard !cloudVlessUUIDs.contains(uuid.lowercased()) else { return nil }
         guard !tunnel.exitBaseNames.isEmpty else { return nil }
         var uniqueBases: [String] = []
-        var seen: Set<String> = []
+        var seen: Set<[UInt8]> = []
         for base in tunnel.exitBaseNames {
             guard !base.isEmpty, base.count <= 200,
                   !base.unicodeScalars.contains(where: {
@@ -95,7 +99,7 @@ nonisolated extension ConfigPipeline {
                   exitNode.uuid?.lowercased() != uuid.lowercased() else {
                 return nil
             }
-            if seen.insert(base).inserted {
+            if seen.insert(Array(base.utf8)).inserted {
                 uniqueBases.append(base)
             }
         }

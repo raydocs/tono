@@ -574,7 +574,15 @@ nonisolated enum HelperProtocolVersion {
 
     static func supportsNodeHome(_ version: String?) -> Bool {
         guard let version else { return false }
-        let parts = version.split(separator: ".").compactMap { Int($0) }
+        let raw = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard raw.count == 3 else { return false }
+        let parts = raw.compactMap { component -> Int? in
+            guard !component.isEmpty,
+                  component.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) }) else {
+                return nil
+            }
+            return Int(component)
+        }
         guard parts.count == 3 else { return false }
         return (parts[0], parts[1], parts[2]) >= (4, 52, 80)
     }

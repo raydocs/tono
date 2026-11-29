@@ -1315,15 +1315,57 @@ final class SingBoxConfigTests: XCTestCase {
             variant: .aiHome
         )
 
+        let stableDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: stableResult.runtimeJSON) as? [String: Any])
         let threeTierDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: threeTierResult.runtimeJSON) as? [String: Any])
         let aiHomeDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: aiHomeResult.runtimeJSON) as? [String: Any])
         XCTAssertTrue(ThreeTierRoutingContract.admits(threeTierDoc))
         XCTAssertTrue(ThreeTierRoutingContract.admitsAIHome(aiHomeDoc))
 
-        for jsonData in [stableResult.runtimeJSON, threeTierResult.runtimeJSON, aiHomeResult.runtimeJSON] {
+        let stableOutbounds = try XCTUnwrap(stableDoc["outbounds"] as? [[String: Any]])
+        let claudeHomeSel = try XCTUnwrap(stableOutbounds.first { $0["tag"] as? String == ConfigPipeline.claudeHomeGroupName })
+        XCTAssertEqual(claudeHomeSel["type"] as? String, "selector")
+        XCTAssertEqual(claudeHomeSel["default"] as? String, ConfigPipeline.homeResidentialProxyName)
+        XCTAssertEqual(claudeHomeSel["outbounds"] as? [String], [ConfigPipeline.homeResidentialProxyName])
+
+        for protectedDoc in [threeTierDoc, aiHomeDoc] {
+            let protectedOutbounds = try XCTUnwrap(protectedDoc["outbounds"] as? [[String: Any]])
+            XCTAssertFalse(protectedOutbounds.contains { $0["tag"] as? String == ConfigPipeline.claudeHomeGroupName })
+        }
+
+        let singBoxBinary = try XCTUnwrap(CoreRuntimeManager().findBinary(), "the packaged sing-box is part of the app")
+        let checkDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tono-home-tunnel-check-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: checkDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: checkDir) }
+
+        for (index, jsonData) in [stableResult.runtimeJSON, threeTierResult.runtimeJSON, aiHomeResult.runtimeJSON].enumerated() {
             let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
             let outbounds = try XCTUnwrap(doc["outbounds"] as? [[String: Any]])
             XCTAssertTrue(ThreeTierRoutingContract.admitsHomeTunnelOutbounds(outbounds, requirePresent: true))
+
+            let outboundTags = Set(outbounds.compactMap { $0["tag"] as? String })
+            let route = try XCTUnwrap(doc["route"] as? [String: Any])
+            if let finalTag = route["final"] as? String {
+                XCTAssertTrue(outboundTags.contains(finalTag), "route.final \(finalTag) missing in doc \(index)")
+            }
+            for rule in (route["rules"] as? [[String: Any]] ?? []) {
+                if let target = rule["outbound"] as? String {
+                    XCTAssertTrue(outboundTags.contains(target), "route rule target \(target) missing in doc \(index)")
+                }
+            }
+
+            let configPath = checkDir.appendingPathComponent("config-\(index).json")
+            try jsonData.write(to: configPath)
+            let process = Process()
+            process.executableURL = singBoxBinary
+            process.arguments = ["check", "-D", checkDir.path, "-c", configPath.path]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = output
+            try process.run()
+            process.waitUntilExit()
+            let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            XCTAssertEqual(process.terminationStatus, 0, "sing-box check failed for doc \(index): \(text)")
 
             let exitSel = try XCTUnwrap(outbounds.first { $0["tag"] as? String == ConfigPipeline.exitGroupName })
             let exitChoices = try XCTUnwrap(exitSel["outbounds"] as? [String])
@@ -1349,6 +1391,64 @@ final class SingBoxConfigTests: XCTestCase {
         }
         reusedUuidDoc["outbounds"] = reusedOutbounds
         XCTAssertFalse(ThreeTierRoutingContract.admits(reusedUuidDoc))
+
+        // Cross-pair cloud UUID reuse (Fixture Alpha UUID used on Tono-Home-Fixture Beta).
+        let alpha = try XCTUnwrap(allNodes.first { $0.name == "Fixture Alpha" })
+        var crossPairUuidDoc = threeTierDoc
+        var crossPairOutbounds = try XCTUnwrap(crossPairUuidDoc["outbounds"] as? [[String: Any]])
+        if let idx = crossPairOutbounds.firstIndex(where: { $0["tag"] as? String == "Tono-Home-Fixture Beta" }) {
+            crossPairOutbounds[idx]["uuid"] = alpha.uuid
+        }
+        crossPairUuidDoc["outbounds"] = crossPairOutbounds
+        XCTAssertFalse(ThreeTierRoutingContract.admits(crossPairUuidDoc))
+
+        // Inconsistent h: UUID across two Tono-Home-* outbounds.
+        var mismatchedHomeUuidDoc = threeTierDoc
+        var mismatchedOutbounds = try XCTUnwrap(mismatchedHomeUuidDoc["outbounds"] as? [[String: Any]])
+        if let idx = mismatchedOutbounds.firstIndex(where: { $0["tag"] as? String == "Tono-Home-Fixture Alpha" }) {
+            mismatchedOutbounds[idx]["uuid"] = "99999999-8888-4777-8666-555555555555"
+        }
+        mismatchedHomeUuidDoc["outbounds"] = mismatchedOutbounds
+        XCTAssertFalse(ThreeTierRoutingContract.admits(mismatchedHomeUuidDoc))
+
+        // Disabled TLS / missing Reality on both base & home outbounds.
+        let tlsMutations: [(inout [String: Any]) -> Void] = [
+            { $0["enabled"] = false },
+            { $0.removeValue(forKey: "reality") },
+            { $0["utls"] = ["enabled": false, "fingerprint": "chrome"] },
+        ]
+        for mutateTLS in tlsMutations {
+            var badTlsDoc = threeTierDoc
+            var badTlsOutbounds = try XCTUnwrap(badTlsDoc["outbounds"] as? [[String: Any]])
+            for tag in ["Fixture Beta", "Tono-Home-Fixture Beta"] {
+                if let idx = badTlsOutbounds.firstIndex(where: { $0["tag"] as? String == tag }),
+                   var tls = badTlsOutbounds[idx]["tls"] as? [String: Any] {
+                    mutateTLS(&tls)
+                    badTlsOutbounds[idx]["tls"] = tls
+                }
+            }
+            badTlsDoc["outbounds"] = badTlsOutbounds
+            XCTAssertFalse(ThreeTierRoutingContract.admits(badTlsDoc))
+        }
+
+        // Lone non-selector/non-socks outbound named Tono-Home-Residential must be rejected in Stable.
+        var loneVlessHome = try XCTUnwrap(threeTierDoc["outbounds"] as? [[String: Any]])
+        loneVlessHome.removeAll { ($0["tag"] as? String ?? "").hasPrefix("Tono-Home-") }
+        var rogueHome = try XCTUnwrap(loneVlessHome.first { $0["tag"] as? String == "Fixture Beta" })
+        rogueHome["tag"] = ConfigPipeline.homeResidentialProxyName
+        loneVlessHome.append(rogueHome)
+        XCTAssertFalse(ThreeTierRoutingContract.admitsHomeTunnelOutbounds(loneVlessHome, requirePresent: false))
+
+        // Legacy socks outbound named Tono-Home-Residential still passes Stable when requirePresent == false.
+        var legacySocksHome = try XCTUnwrap(threeTierDoc["outbounds"] as? [[String: Any]])
+        legacySocksHome.removeAll { ($0["tag"] as? String ?? "").hasPrefix("Tono-Home-") }
+        legacySocksHome.append([
+            "type": "socks", "tag": ConfigPipeline.homeResidentialProxyName, "version": "5",
+            "server": "home.example", "server_port": 1080, "username": "u", "password": "p",
+            "network": "tcp", "detour": ConfigPipeline.exitGroupName,
+        ])
+        XCTAssertTrue(ThreeTierRoutingContract.admitsHomeTunnelOutbounds(legacySocksHome, requirePresent: false))
+        XCTAssertFalse(ThreeTierRoutingContract.admitsHomeTunnelOutbounds(legacySocksHome, requirePresent: true))
 
         var detourDoc = aiHomeDoc
         var detourOutbounds = try XCTUnwrap(detourDoc["outbounds"] as? [[String: Any]])

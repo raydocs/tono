@@ -279,22 +279,25 @@ extension AppState {
                 proxyTarget($0.name, matches: previousSelection ?? "")
             }
             let previousHome: ProxyNode?
-            let nextHome: ProxyNode?
-            if let tunnel = validatedRouting?.homeTunnel {
+            if let previousHomeTunnel {
                 previousHome = ConfigPipeline.selectedHomeTunnelExit(
                     selectedNodeName: previousSelection ?? "",
-                    tunnel: tunnel,
+                    tunnel: previousHomeTunnel,
                     nodes: previousCloudNodes
                 )
+            } else {
+                previousHome = previousHomeName.flatMap { homeName in
+                    previousCloudNodes.first { proxyTarget($0.name, matches: homeName) }
+                }
+            }
+            let nextHome: ProxyNode?
+            if let tunnel = validatedRouting?.homeTunnel {
                 nextHome = ConfigPipeline.selectedHomeTunnelExit(
                     selectedNodeName: previousSelection ?? "",
                     tunnel: tunnel,
                     nodes: nodes
                 )
             } else {
-                previousHome = previousHomeName.flatMap { homeName in
-                    previousCloudNodes.first { proxyTarget($0.name, matches: homeName) }
-                }
                 nextHome = (validatedRouting?.homeProxy).flatMap { homeName in
                     nodes.first { proxyTarget($0.name, matches: homeName) }
                 }
@@ -423,8 +426,8 @@ extension AppState {
             try checkField(ht.homeExitId)
             try checkField(ht.clientUuid)
             var uniqueBases: [String] = []
-            var seen: Set<String> = []
-            for base in ht.exitBaseNames where seen.insert(base).inserted {
+            var seen: Set<[UInt8]> = []
+            for base in ht.exitBaseNames where seen.insert(Array(base.utf8)).inserted {
                 try checkField(base, forbidComma: true)
                 uniqueBases.append(base)
             }
@@ -475,6 +478,9 @@ extension AppState {
             }
             computed = catalogRoutingToken(routing: routing, version: 1)
         case 2:
+            guard let servedDigest, !servedDigest.isEmpty else {
+                throw TonoAPIClient.APIError.invalidResponse
+            }
             computed = try catalogRoutingDigestV2(routing: routing)
         default:
             throw TonoAPIClient.APIError.invalidResponse
@@ -694,7 +700,10 @@ extension AppState {
             return nodes.first(where: { proxyTarget($0.name, matches: name) })?.name
         }
 
-        let homeTunnel = try ConfigPipeline.validatedHomeTunnel(routing.homeTunnel, nodes: nodes)
+        let homeTunnel = ConfigPipeline.validatedHomeTunnel(routing.homeTunnel, nodes: nodes)
+        if routing.homeTunnel != nil, homeTunnel == nil {
+            throw TonoAPIClient.APIError.invalidResponse
+        }
         let validatedSocks5 = ConfigPipeline.validatedHomeSocks5(routing.homeSocks5)
         if routing.homeSocks5 != nil, validatedSocks5 == nil {
             // Never include the credential-bearing value in diagnostics.

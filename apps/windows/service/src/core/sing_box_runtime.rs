@@ -782,7 +782,7 @@ mod tests {
         ai_home["outbounds"].as_array_mut().unwrap().push(ai_graph["direct_outbound"].clone());
         assert_eq!(super::admit_ai_home_start_runtime(&ai_home.to_string()), Ok(()));
 
-        // Tampered: reused u: UUID, detour, and Tono-Home-* leaked into Tono-Exit.
+        // Tampered: reused u: UUID, detour, Tono-Home-* leaked into Tono-Exit, and disabled TLS on both sides.
         for mutate in [
             Box::new(|doc: &mut Value| {
                 doc["outbounds"][2]["uuid"] = json!("00000000-0000-4000-8000-000000000000");
@@ -792,6 +792,10 @@ mod tests {
             }),
             Box::new(|doc: &mut Value| {
                 doc["outbounds"][1]["outbounds"] = json!(["Fixture Alpha", "Tono-Home-Fixture Alpha"]);
+            }),
+            Box::new(|doc: &mut Value| {
+                doc["outbounds"][0]["tls"]["enabled"] = json!(false);
+                doc["outbounds"][2]["tls"]["enabled"] = json!(false);
             }),
         ] {
             let mut bad_stable = stable.clone();
@@ -806,5 +810,19 @@ mod tests {
             mutate(&mut bad_ai);
             assert!(super::admit_ai_home_start_runtime(&bad_ai.to_string()).is_err());
         }
+
+        // Lone VLESS outbound named Tono-Home-Residential must be refused in Stable.
+        let mut rogue_stable = compiled();
+        rogue_stable["outbounds"].as_array_mut().unwrap().push(json!({
+            "type": "vless",
+            "tag": "Tono-Home-Residential",
+            "server": "198.51.100.1",
+            "server_port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "tcp",
+            "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
+                    "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}
+        }));
+        assert!(admit_owned_runtime(&rogue_stable.to_string()).is_err());
     }
 }

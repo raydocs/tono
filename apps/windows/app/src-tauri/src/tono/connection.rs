@@ -40,7 +40,7 @@ pub(crate) use heal::{
 mod platform;
 mod unarmed_probe;
 mod core_select;
-pub(crate) use core_select::prefers_sing_box;
+pub(crate) use core_select::{prefers_sing_box, sing_box_image_is_authenticated};
 mod attempt;
 mod entry;
 mod guards;

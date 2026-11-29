@@ -338,6 +338,13 @@ pub fn build_runtime(input: RuntimeInput<'_>) -> Result<OwnedSingBoxRuntime, Sin
     }
     let home_target = if let Some(tunnel) = &input.routing.home_tunnel {
         let active = active_home_tunnel_exit.ok_or(UnsupportedHomeRoute)?;
+        if input
+            .nodes
+            .iter()
+            .any(|node| !node.is_hysteria2() && node.uuid.eq_ignore_ascii_case(&tunnel.client_uuid))
+        {
+            return Err(UnsupportedHomeRoute);
+        }
         let mut home_choices = Vec::with_capacity(tunnel.exit_base_names.len());
         let mut seen_bases = BTreeSet::new();
         for base in &tunnel.exit_base_names {
@@ -1660,6 +1667,20 @@ reality-opts:
         assert_eq!(
             crate::three_tier::admit_ai_home_runtime(&serde_json::from_str(ai_home.runtime_json()).unwrap()),
             Ok(true)
+        );
+
+        // Cross-node VLESS UUID reuse (Fixture Alpha's UUID used on homeTunnel paired only with Fixture Beta).
+        let cross_uuid_routing = CatalogRouting {
+            home_tunnel: Some(crate::CatalogHomeTunnel {
+                home_exit_id: "exit-1".into(),
+                client_uuid: nodes[0].uuid.clone(),
+                exit_base_names: vec!["Fixture Beta".into()],
+            }),
+            ..CatalogRouting::default()
+        };
+        assert_eq!(
+            build_runtime(input(&nodes, &cross_uuid_routing)).unwrap_err(),
+            SingBoxError::UnsupportedHomeRoute
         );
     }
 }

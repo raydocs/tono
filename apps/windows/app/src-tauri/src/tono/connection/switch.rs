@@ -204,6 +204,21 @@ pub(super) fn hot_switch_allowed(previous: Option<&ValidatedNode>, next: &Valida
     previous.is_some_and(|previous| previous.is_hysteria2() == next.is_hysteria2())
 }
 
+pub(super) fn hot_switch_requires_cold_for_tun_exclusions(
+    sing_box_core: bool,
+    old_endpoints: &[tono_service_protocol::ProxyEndpoint],
+    new_endpoints: &[tono_service_protocol::ProxyEndpoint],
+) -> bool {
+    if !sing_box_core {
+        return false;
+    }
+    let old_ips: std::collections::BTreeSet<&str> =
+        old_endpoints.iter().map(|endpoint| endpoint.ip.as_str()).collect();
+    let new_ips: std::collections::BTreeSet<&str> =
+        new_endpoints.iter().map(|endpoint| endpoint.ip.as_str()).collect();
+    old_ips != new_ips
+}
+
 pub async fn switch_selected_node(
     state: Arc<TonoState>,
     app: AppHandle,
@@ -253,9 +268,10 @@ pub async fn switch_selected_node(
         let secret = inner.controller_secret.clone();
         let port = inner.controller_port;
         let ai_home = inner.session_mode.is_ai_home();
-        (previous, next, routing, nodes, secret, port, ai_home)
+        let sing_box_core = inner.sing_box_core;
+        (previous, next, routing, nodes, secret, port, ai_home, sing_box_core)
     };
-    let (previous, next, routing, nodes, secret, port, ai_home) = snapshot;
+    let (previous, next, routing, nodes, secret, port, ai_home, sing_box_core) = snapshot;
     // The controller proxy the runtime dials now (` · hy2` for an automatic hop).
     let previous_dial = previous
         .as_ref()
@@ -267,6 +283,15 @@ pub async fn switch_selected_node(
     // AI Home compiles `route_exclude_address` for the selected exit and forbids in-place
     // endpoint mutations; UDP fallback rules are also fixed when the runtime is built.
     if ai_home || !hot_switch_allowed(previous.as_ref(), &next) {
+        cold_switch_selected_node(state, app, generation, guard).await;
+        return;
+    }
+    let old_endpoints = previous
+        .as_ref()
+        .map(|node| proxy_endpoints_for(node, &nodes, routing.as_ref()))
+        .unwrap_or_default();
+    let new_endpoints = proxy_endpoints_for(&next, &nodes, routing.as_ref());
+    if hot_switch_requires_cold_for_tun_exclusions(sing_box_core, &old_endpoints, &new_endpoints) {
         cold_switch_selected_node(state, app, generation, guard).await;
         return;
     }
@@ -298,11 +323,6 @@ pub async fn switch_selected_node(
         }
         _ => None,
     };
-    let old_endpoints = previous
-        .as_ref()
-        .map(|node| proxy_endpoints_for(node, &nodes, routing.as_ref()))
-        .unwrap_or_default();
-    let new_endpoints = proxy_endpoints_for(&next, &nodes, routing.as_ref());
     let union = unique_proxy_endpoints([&old_endpoints[..], &new_endpoints[..]].concat());
     if union.is_empty() {
         restore_selected_node(&state, &app, generation, &previous_name).await;

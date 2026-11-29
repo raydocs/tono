@@ -23,15 +23,21 @@ struct StrictRuntimeProof {
             throw HelperFailure.invalid("Strict runtime has no admitted physical interface.")
         }
         self.interface = interface
-        exits = try outbounds.filter { ["vless", "hysteria2"].contains($0["type"] as? String ?? "") }.map {
-            guard $0["type"] as? String == "vless",
-                  let address = $0["server"] as? String, !address.contains(":"),
+        var seenExits: Set<KillSwitchEndpoint> = []
+        var deduplicatedExits: [KillSwitchEndpoint] = []
+        for outbound in outbounds where ["vless", "hysteria2"].contains(outbound["type"] as? String ?? "") {
+            guard outbound["type"] as? String == "vless",
+                  let address = outbound["server"] as? String, !address.contains(":"),
                   KillSwitchManager.canonicalPublicAddress(address) == address,
-                  let port = $0["server_port"] as? Int, let bounded = UInt16(exactly: port), bounded > 0 else {
+                  let port = outbound["server_port"] as? Int, let bounded = UInt16(exactly: port), bounded > 0 else {
                 throw HelperFailure.invalid("Initial strict graph requires public literal IPv4 TCP exits.")
             }
-            return KillSwitchEndpoint(address: address, transport: "tcp", port: bounded)
+            let endpoint = KillSwitchEndpoint(address: address, transport: "tcp", port: bounded)
+            if seenExits.insert(endpoint).inserted {
+                deduplicatedExits.append(endpoint)
+            }
         }
+        exits = deduplicatedExits
         guard !exits.isEmpty else { throw HelperFailure.invalid("Strict runtime has no exit.") }
     }
 }
