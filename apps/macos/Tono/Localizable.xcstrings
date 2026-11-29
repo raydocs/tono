@@ -9249,7 +9249,8 @@
     "Show the runtime logs tab in the sidebar.": {"extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Show the runtime logs tab in the sidebar."}}, "zh-Hans": {"stringUnit": {"state": "translated", "value": "在侧边栏中显示运行日志标签页。"}}}},
     "Learn more about %@": {"extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Learn more about %@"}}, "zh-Hans": {"stringUnit": {"state": "translated", "value": "了解「%@」的详细说明"}}}},
     "Value is required": {"extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Value is required"}}, "zh-Hans": {"stringUnit": {"state": "translated", "value": "请输入规则值"}}}},
-    "System DNS: %@ · ": {"extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "System DNS: %@ · "}}, "zh-Hans": {"stringUnit": {"state": "translated", "value": "系统 DNS：%@ · "}}}}
+    "System DNS: %@ · ": {"extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "System DNS: %@ · "}}, "zh-Hans": {"stringUnit": {"state": "translated", "value": "系统 DNS：%@ · "}}}},
+    "Your routing configuration changed. Strict mode is still blocking traffic. Click Restore internet before reconnecting.": {"extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Your routing configuration changed. Strict mode is still blocking traffic. Click Restore internet before reconnecting."}}, "zh-Hans": {"stringUnit": {"state": "translated", "value": "路由配置已变更。严格模式仍在拦截流量。请先点击「恢复正常网络」，再重新连接。"}}}}
   },
   "version": "1.0"
 }
