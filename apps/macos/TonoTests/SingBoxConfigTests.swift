@@ -1256,4 +1256,120 @@ final class SingBoxConfigTests: XCTestCase {
             })
         }
     }
+
+    func testHomeTunnelCompilesVLESSSelectorAcrossModesAndRejectsTampering() throws {
+        var allNodes = try nodes()
+        let beta = try XCTUnwrap(allNodes.first { $0.name == "Fixture Beta" })
+        let hy2 = try catalogHY2(
+            name: "Fixture Beta · hy2",
+            server: beta.server,
+            spki: Data(repeating: 0xcd, count: 32).base64EncodedString()
+        )
+        allNodes.append(hy2)
+        let clientUuid = "22222222-3333-4444-8555-666666666666"
+        XCTAssertNotEqual(clientUuid.lowercased(), beta.uuid?.lowercased())
+        let tunnel = TonoExitCatalogHomeTunnel(
+            homeExitId: "exit-beta",
+            clientUuid: clientUuid,
+            exitBaseNames: ["Fixture Alpha", "Fixture Beta"]
+        )
+
+        let hy2Overlay = ConfigPipeline.OverlayConfig(
+            mixedPort: 29190,
+            externalController: "127.0.0.1:29191",
+            secret: secret,
+            tunEnabled: true,
+            selectedNodeName: "Fixture Beta · hy2",
+            claudeHomeTunnel: tunnel
+        )
+        let stableResult = try ConfigPipeline.buildSingBoxRuntime(
+            overlay: hy2Overlay,
+            nodes: allNodes,
+            directPlan: nil
+        )
+        XCTAssertTrue(stableResult.dialEndpoints.contains(
+            .init(host: beta.server, port: UInt16(beta.port), transport: "tcp")
+        ))
+        XCTAssertTrue(stableResult.dialEndpoints.contains(
+            .init(host: hy2.server, port: UInt16(hy2.port), transport: "udp")
+        ))
+
+        let vlessOverlay = ConfigPipeline.OverlayConfig(
+            mixedPort: 29190,
+            externalController: "127.0.0.1:29191",
+            secret: secret,
+            tunEnabled: true,
+            selectedNodeName: "Fixture Beta",
+            claudeHomeTunnel: tunnel
+        )
+        let threeTierResult = try ConfigPipeline.buildThreeTierSingBoxRuntime(
+            overlay: vlessOverlay,
+            nodes: allNodes,
+            physicalInterface: "en0",
+            variant: .threeTier
+        )
+        let aiHomeResult = try ConfigPipeline.buildThreeTierSingBoxRuntime(
+            overlay: vlessOverlay,
+            nodes: allNodes,
+            physicalInterface: "en0",
+            variant: .aiHome
+        )
+
+        let threeTierDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: threeTierResult.runtimeJSON) as? [String: Any])
+        let aiHomeDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: aiHomeResult.runtimeJSON) as? [String: Any])
+        XCTAssertTrue(ThreeTierRoutingContract.admits(threeTierDoc))
+        XCTAssertTrue(ThreeTierRoutingContract.admitsAIHome(aiHomeDoc))
+
+        for jsonData in [stableResult.runtimeJSON, threeTierResult.runtimeJSON, aiHomeResult.runtimeJSON] {
+            let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: jsonData) as? [String: Any])
+            let outbounds = try XCTUnwrap(doc["outbounds"] as? [[String: Any]])
+            XCTAssertTrue(ThreeTierRoutingContract.admitsHomeTunnelOutbounds(outbounds, requirePresent: true))
+
+            let exitSel = try XCTUnwrap(outbounds.first { $0["tag"] as? String == ConfigPipeline.exitGroupName })
+            let exitChoices = try XCTUnwrap(exitSel["outbounds"] as? [String])
+            XCTAssertFalse(exitChoices.contains { $0.hasPrefix(ConfigPipeline.homeTunnelOutboundPrefix) })
+
+            let homeSel = try XCTUnwrap(outbounds.first { $0["tag"] as? String == ConfigPipeline.homeResidentialProxyName })
+            XCTAssertEqual(homeSel["default"] as? String, "Tono-Home-Fixture Beta")
+            XCTAssertEqual(homeSel["interrupt_exist_connections"] as? Bool, true)
+            XCTAssertEqual(homeSel["outbounds"] as? [String], ["Tono-Home-Fixture Beta", "Tono-Home-Fixture Alpha"])
+
+            let homeBeta = try XCTUnwrap(outbounds.first { $0["tag"] as? String == "Tono-Home-Fixture Beta" })
+            XCTAssertEqual(homeBeta["type"] as? String, "vless")
+            XCTAssertEqual(homeBeta["network"] as? String, "tcp")
+            XCTAssertEqual(homeBeta["uuid"] as? String, clientUuid)
+            XCTAssertNil(homeBeta["detour"])
+        }
+
+        // Tamper checks against ThreeTierRoutingContract.
+        var reusedUuidDoc = threeTierDoc
+        var reusedOutbounds = try XCTUnwrap(reusedUuidDoc["outbounds"] as? [[String: Any]])
+        if let idx = reusedOutbounds.firstIndex(where: { $0["tag"] as? String == "Tono-Home-Fixture Beta" }) {
+            reusedOutbounds[idx]["uuid"] = beta.uuid
+        }
+        reusedUuidDoc["outbounds"] = reusedOutbounds
+        XCTAssertFalse(ThreeTierRoutingContract.admits(reusedUuidDoc))
+
+        var detourDoc = aiHomeDoc
+        var detourOutbounds = try XCTUnwrap(detourDoc["outbounds"] as? [[String: Any]])
+        if let idx = detourOutbounds.firstIndex(where: { $0["tag"] as? String == "Tono-Home-Fixture Beta" }) {
+            detourOutbounds[idx]["detour"] = ConfigPipeline.exitGroupName
+        }
+        detourDoc["outbounds"] = detourOutbounds
+        XCTAssertFalse(ThreeTierRoutingContract.admitsAIHome(detourDoc))
+
+        var mixedSocks = threeTierDoc
+        var mixedOutbounds = try XCTUnwrap(mixedSocks["outbounds"] as? [[String: Any]])
+        mixedOutbounds.append(["type": "socks", "tag": "bad-socks", "detour": ConfigPipeline.exitGroupName])
+        mixedSocks["outbounds"] = mixedOutbounds
+        XCTAssertFalse(ThreeTierRoutingContract.admits(mixedSocks))
+
+        var leakedExit = threeTierDoc
+        var leakedOutbounds = try XCTUnwrap(leakedExit["outbounds"] as? [[String: Any]])
+        if let idx = leakedOutbounds.firstIndex(where: { $0["tag"] as? String == ConfigPipeline.exitGroupName }) {
+            leakedOutbounds[idx]["outbounds"] = ["Fixture Alpha", "Fixture Beta", "Tono-Home-Fixture Beta"]
+        }
+        leakedExit["outbounds"] = leakedOutbounds
+        XCTAssertFalse(ThreeTierRoutingContract.admits(leakedExit))
+    }
 }

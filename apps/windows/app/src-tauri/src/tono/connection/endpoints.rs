@@ -22,8 +22,15 @@ pub(super) fn proxy_endpoints_for(
     nodes: &[ValidatedNode],
     routing: Option<&tono_core::CatalogRouting>,
 ) -> Vec<ProxyEndpoint> {
-    let home_socks5 = routing.and_then(|routing| routing.home_socks5.as_ref());
-    let home_node = if home_socks5.is_some() {
+    let home_tunnel = routing.and_then(|routing| routing.home_tunnel.as_ref());
+    let home_socks5 = if home_tunnel.is_some() {
+        None
+    } else {
+        routing.and_then(|routing| routing.home_socks5.as_ref())
+    };
+    let home_node = if let Some(tunnel) = home_tunnel {
+        tono_core::select_home_tunnel_exit(&node.name, nodes, tunnel)
+    } else if home_socks5.is_some() {
         None
     } else {
         routing

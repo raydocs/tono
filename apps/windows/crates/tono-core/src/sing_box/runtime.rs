@@ -160,7 +160,7 @@ pub fn build_runtime(input: RuntimeInput<'_>) -> Result<OwnedSingBoxRuntime, Sin
             "hy2" if input.nodes.iter().any(|node| node.is_hysteria2()) => (),
             "hy2" => return Err(UnsupportedCertificatePin),
             "direct" if input.direct_plan.is_some() => (),
-            "home" if input.routing.home_proxy.is_some() || input.routing.home_socks5.is_some() => {}
+            "home" if input.routing.home_proxy.is_some() || input.routing.has_residential_home() => {}
             _ => return Err(UnsupportedPolicy),
         }
     }
@@ -189,7 +189,7 @@ pub fn build_runtime(input: RuntimeInput<'_>) -> Result<OwnedSingBoxRuntime, Sin
         .ok_or(InvalidNode)?;
     crate::catalog::validate_residential_routing(input.routing, input.nodes)
         .map_err(|_| UnsupportedHomeRoute)?;
-    let home = if input.routing.home_socks5.is_some() {
+    let home = if input.routing.has_residential_home() {
         None
     } else {
         input
@@ -286,6 +286,15 @@ pub fn build_runtime(input: RuntimeInput<'_>) -> Result<OwnedSingBoxRuntime, Sin
     if let Some(home) = home {
         dial_endpoints.push(endpoint(home));
     }
+    let active_home_tunnel_exit = if let Some(tunnel) = &input.routing.home_tunnel {
+        let Some(active) = config::select_home_tunnel_exit(input.selected, input.nodes, tunnel) else {
+            return Err(UnsupportedHomeRoute);
+        };
+        dial_endpoints.push(endpoint(active));
+        Some(active)
+    } else {
+        None
+    };
     dial_endpoints.sort();
     dial_endpoints.dedup();
     let exclusions: BTreeSet<_> = dial_endpoints
@@ -327,7 +336,72 @@ pub fn build_runtime(input: RuntimeInput<'_>) -> Result<OwnedSingBoxRuntime, Sin
     {
         return Err(UnsupportedCertificatePin);
     }
-    let home_target = if let Some(socks) = &input.routing.home_socks5 {
+    let home_target = if let Some(tunnel) = &input.routing.home_tunnel {
+        let active = active_home_tunnel_exit.ok_or(UnsupportedHomeRoute)?;
+        let mut home_choices = Vec::with_capacity(tunnel.exit_base_names.len());
+        let mut seen_bases = BTreeSet::new();
+        for base in &tunnel.exit_base_names {
+            if !seen_bases.insert(base.as_str()) {
+                continue;
+            }
+            let Some((idx, exit_node)) = input
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, node)| !node.is_hysteria2() && &node.name == base)
+            else {
+                return Err(UnsupportedHomeRoute);
+            };
+            if unavailable_nodes.contains(&idx)
+                || exit_node.uuid.eq_ignore_ascii_case(&tunnel.client_uuid)
+                || exit_node.client_fingerprint.as_deref().unwrap_or("chrome") != "chrome"
+                || URL_SAFE_NO_PAD
+                    .decode(&exit_node.reality_public_key)
+                    .map_or(true, |v| v.len() != 32)
+            {
+                return Err(UnsupportedHomeRoute);
+            }
+            let tag = format!("{}{}", config::HOME_TUNNEL_OUTBOUND_PREFIX, exit_node.name);
+            let mut outbound = json!({
+                "type": "vless",
+                "tag": tag,
+                "server": exit_node.server,
+                "server_port": exit_node.port,
+                "uuid": tunnel.client_uuid,
+                "network": "tcp",
+                "tls": {
+                    "enabled": true,
+                    "server_name": exit_node.servername,
+                    "utls": {"enabled": true, "fingerprint": "chrome"},
+                    "reality": {
+                        "enabled": true,
+                        "public_key": exit_node.reality_public_key,
+                        "short_id": exit_node.reality_short_id
+                    }
+                }
+            });
+            if let Some(flow) = &exit_node.flow {
+                outbound["flow"] = json!(flow);
+            }
+            outbounds.push(outbound);
+            home_choices.push(tag);
+        }
+        let default_tag = format!("{}{}", config::HOME_TUNNEL_OUTBOUND_PREFIX, active.name);
+        if home_choices.is_empty() || !home_choices.iter().any(|c| c == &default_tag) {
+            return Err(UnsupportedHomeRoute);
+        }
+        let ordered_home: Vec<String> = std::iter::once(default_tag.clone())
+            .chain(home_choices.into_iter().filter(|tag| tag != &default_tag))
+            .collect();
+        outbounds.push(json!({
+            "type": "selector",
+            "tag": config::HOME_SOCKS5_OUTBOUND_NAME,
+            "outbounds": ordered_home,
+            "default": default_tag,
+            "interrupt_exist_connections": true
+        }));
+        Some(config::HOME_SOCKS5_OUTBOUND_NAME)
+    } else if let Some(socks) = &input.routing.home_socks5 {
         outbounds.push(json!({"type":"socks","tag":config::HOME_SOCKS5_OUTBOUND_NAME,"server":socks.host,"server_port":socks.port,
             "version":"5","username":socks.username,"password":socks.password,"detour":"Tono-Exit"}));
         Some(config::HOME_SOCKS5_OUTBOUND_NAME)
@@ -575,7 +649,7 @@ fn build_owned_graph_runtime(
     physical_interface: &str,
     variant: crate::three_tier::Variant,
 ) -> Result<OwnedSingBoxRuntime, SingBoxError> {
-    if input.direct_plan.is_some() || input.routing.home_socks5.is_none() {
+    if input.direct_plan.is_some() || !input.routing.has_residential_home() {
         return Err(SingBoxError::UnsupportedPolicy);
     }
     let mut compiled = build_runtime(input)?;
@@ -1016,6 +1090,7 @@ mod tests {
                 username: "user".into(),
                 password: "sensitive-home-secret".into(),
             }),
+            home_tunnel: None,
         };
         let runtime = build_runtime(input(&nodes, &routing)).unwrap();
         let value: Value = serde_json::from_str(runtime.runtime_json()).unwrap();
@@ -1492,5 +1567,99 @@ reality-opts:
             req.direct_plan = Some(&bad);
             assert_eq!(build_runtime(req).unwrap_err(), SingBoxError::UnsupportedPolicy);
         }
+    }
+
+    #[test]
+    fn home_tunnel_compiles_vless_selector_across_all_modes_and_keeps_tcp_permit_for_hy2() {
+        use base64::Engine as _;
+        let spki = base64::engine::general_purpose::STANDARD.encode([0x11u8; 32]);
+        let mut nodes = nodes();
+        let hy2 = node::admit_node(
+            &serde_yaml_ng::to_value(json!({
+                "name": "Fixture Beta · hy2",
+                "type": "hysteria2",
+                "server": "9.9.9.9",
+                "port": 8443,
+                "password": "22222222-2222-4222-8222-222222222222",
+                "sni": "hy2.example",
+                "fingerprint": "ab".repeat(32),
+                "certificate-public-key-sha256": spki,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        nodes.push(hy2);
+
+        let routing = CatalogRouting {
+            home_tunnel: Some(crate::CatalogHomeTunnel {
+                home_exit_id: "exit-1".into(),
+                client_uuid: "33333333-3333-4333-8333-333333333333".into(),
+                exit_base_names: vec!["Fixture Alpha".into(), "Fixture Beta".into()],
+            }),
+            ..CatalogRouting::default()
+        };
+        let make_req = || {
+            let mut req = input(&nodes, &routing);
+            req.selected = "Fixture Beta · hy2";
+            req
+        };
+
+        let stable = build_runtime(make_req()).unwrap();
+        let three_tier = build_three_tier_runtime(make_req(), "Ethernet 7").unwrap();
+        let ai_home = build_ai_home_runtime(make_req(), "Ethernet 7").unwrap();
+
+        assert!(stable.dial_endpoints().contains(&DialEndpoint {
+            host: "9.9.9.9".parse().unwrap(),
+            port: 8443,
+            transport: Transport::Udp,
+        }));
+        assert!(stable.dial_endpoints().contains(&DialEndpoint {
+            host: "9.9.9.9".parse().unwrap(),
+            port: 8443,
+            transport: Transport::Tcp,
+        }));
+
+        for (label, json_str) in [
+            ("stable", stable.runtime_json()),
+            ("three-tier", three_tier.runtime_json()),
+            ("ai-home", ai_home.runtime_json()),
+        ] {
+            let doc: Value = serde_json::from_str(json_str).unwrap();
+            let outbounds = doc["outbounds"].as_array().unwrap();
+            assert_eq!(
+                crate::three_tier::admit_home_tunnel_outbounds(outbounds, true),
+                Ok(true),
+                "{label} must satisfy paired homeTunnel outbound contract"
+            );
+            let exit_sel = outbounds.iter().find(|o| o["tag"] == "Tono-Exit").unwrap();
+            assert!(!exit_sel["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|choice| choice.as_str().is_some_and(|s| s.starts_with(config::HOME_TUNNEL_OUTBOUND_PREFIX))));
+            let home_sel = outbounds
+                .iter()
+                .find(|o| o["tag"] == config::HOME_SOCKS5_OUTBOUND_NAME)
+                .unwrap();
+            assert_eq!(home_sel["default"], "Tono-Home-Fixture Beta");
+            assert_eq!(home_sel["interrupt_exist_connections"], json!(true));
+            assert_eq!(
+                home_sel["outbounds"],
+                json!(["Tono-Home-Fixture Beta", "Tono-Home-Fixture Alpha"])
+            );
+            let home_beta = outbounds.iter().find(|o| o["tag"] == "Tono-Home-Fixture Beta").unwrap();
+            assert_eq!(home_beta["type"], "vless");
+            assert_eq!(home_beta["network"], "tcp");
+            assert_eq!(home_beta["uuid"], "33333333-3333-4333-8333-333333333333");
+            assert!(home_beta.get("detour").is_none());
+        }
+        assert_eq!(
+            crate::three_tier::admit_runtime(&serde_json::from_str(three_tier.runtime_json()).unwrap()),
+            Ok(true)
+        );
+        assert_eq!(
+            crate::three_tier::admit_ai_home_runtime(&serde_json::from_str(ai_home.runtime_json()).unwrap()),
+            Ok(true)
+        );
     }
 }

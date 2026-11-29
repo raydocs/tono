@@ -28,18 +28,23 @@ pub(crate) async fn admit_strict_start(
         .and_then(|outbound| outbound["bind_interface"].as_str())
         .context("three-tier physical interface missing")?.to_owned();
     prove_strict_interface(&interface).await?;
-    let exit_endpoints = value["outbounds"].as_array().context("missing outbounds")?
-        .iter().filter(|outbound| matches!(outbound["type"].as_str(), Some("vless" | "hysteria2")))
-        .map(|outbound| {
-            let ip = outbound["server"].as_str().context("strict exit needs literal IPv4")?;
-            let address: Ipv4Addr = ip.parse().context("strict exit needs literal IPv4")?;
-            let port = outbound["server_port"].as_u64().and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port > 0).context("invalid strict exit port")?;
-            if outbound["type"] != "vless" || !is_public_direct_ipv4(address) {
-                bail!("initial three-tier exit must be public IPv4 VLESS/TCP");
-            }
-            Ok(ProxyEndpoint { ip: ip.to_owned(), port, protocol: crate::ProxyProtocol::Tcp })
-        }).collect::<Result<Vec<_>>>()?;
+    let mut exit_endpoints = Vec::new();
+    for outbound in value["outbounds"].as_array().context("missing outbounds")? {
+        if !matches!(outbound["type"].as_str(), Some("vless" | "hysteria2")) {
+            continue;
+        }
+        let ip = outbound["server"].as_str().context("strict exit needs literal IPv4")?;
+        let address: Ipv4Addr = ip.parse().context("strict exit needs literal IPv4")?;
+        let port = outbound["server_port"].as_u64().and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0).context("invalid strict exit port")?;
+        if outbound["type"] != "vless" || !is_public_direct_ipv4(address) {
+            bail!("initial three-tier exit must be public IPv4 VLESS/TCP");
+        }
+        let endpoint = ProxyEndpoint { ip: ip.to_owned(), port, protocol: crate::ProxyProtocol::Tcp };
+        if !exit_endpoints.contains(&endpoint) {
+            exit_endpoints.push(endpoint);
+        }
+    }
     if exit_endpoints.is_empty() { bail!("strict graph has no cloud exit"); }
     Ok(Some(StrictContract {
         runtime_sha256: strict_runtime_digest(&runtime.yaml),
@@ -155,27 +160,27 @@ pub(crate) async fn admit_ai_home_start(
         .context("AI Home physical interface missing")?
         .to_owned();
     prove_strict_interface(&interface).await?;
-    let exits = value["outbounds"]
-        .as_array()
-        .context("missing outbounds")?
-        .iter()
-        .filter(|outbound| matches!(outbound["type"].as_str(), Some("vless" | "hysteria2")))
-        .map(|outbound| {
-            let ip = outbound["server"]
-                .as_str()
-                .context("AI Home exit needs literal IPv4")?;
-            let address: Ipv4Addr = ip.parse().context("AI Home exit needs literal IPv4")?;
-            let port = outbound["server_port"]
-                .as_u64()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port > 0)
-                .context("invalid AI Home exit port")?;
-            if !is_public_direct_ipv4(address) {
-                bail!("AI Home exit must be public IPv4");
-            }
-            Ok((address, port))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut exits = Vec::new();
+    for outbound in value["outbounds"].as_array().context("missing outbounds")? {
+        if !matches!(outbound["type"].as_str(), Some("vless" | "hysteria2")) {
+            continue;
+        }
+        let ip = outbound["server"]
+            .as_str()
+            .context("AI Home exit needs literal IPv4")?;
+        let address: Ipv4Addr = ip.parse().context("AI Home exit needs literal IPv4")?;
+        let port = outbound["server_port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+            .context("invalid AI Home exit port")?;
+        if !is_public_direct_ipv4(address) {
+            bail!("AI Home exit must be public IPv4");
+        }
+        if !exits.contains(&(address, port)) {
+            exits.push((address, port));
+        }
+    }
     if exits.is_empty() {
         bail!("AI Home graph has no cloud exit");
     }

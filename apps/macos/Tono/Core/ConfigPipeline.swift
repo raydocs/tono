@@ -30,6 +30,8 @@ nonisolated struct ConfigPipeline {
         /// Optional cloud-assigned residential SOCKS5 upstream. It is chained
         /// through `Tono-Exit`, so its host is not a direct PF exception.
         var claudeHomeSocks5: TonoExitCatalogHomeSocks5? = nil
+        /// Optional node-side residential `h:` VLESS directive (`homeTunnel`).
+        var claudeHomeTunnel: TonoExitCatalogHomeTunnel? = nil
         /// "Allow local network devices" (D7). Off, the default, rejects the
         /// local ranges in the Core. Callers pass one snapshot of
         /// `LocalNetworkDevicesSync.desired`: the value and the generation it
@@ -344,6 +346,7 @@ nonisolated struct ConfigPipeline {
     ]
     static let claudeHomeGroupName = "Tono-Claude-Home"
     static let homeResidentialProxyName = "Tono-Home-Residential"
+    static let homeTunnelOutboundPrefix = "Tono-Home-"
     static let directProxyName = "Tono-China-Direct"
     static let webDirectProxyName = "Tono-China-Web-Direct"
     /// Wraps the interface-bound web direct outbound so a China path that is

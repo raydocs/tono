@@ -125,10 +125,13 @@ nonisolated extension ConfigPipeline {
         guard usable.contains(where: { $0.name == selected }) || (selected == homeNodeName && transport != nil) else {
             throw SingBoxError.invalidNode
         }
-        let homeSocks = validatedHomeSocks5(overlay.claudeHomeSocks5)
+        let homeTunnel = validatedHomeTunnel(overlay.claudeHomeTunnel, nodes: usable)
+        let rawSocksValid = overlay.claudeHomeSocks5 == nil || validatedHomeSocks5(overlay.claudeHomeSocks5) != nil
+        let homeSocks = homeTunnel == nil ? validatedHomeSocks5(overlay.claudeHomeSocks5) : nil
         let home = admittedResidentialTerminal(overlay: overlay, validatedOwnedNodes: usable)
-        guard overlay.claudeHomeSocks5 == nil || homeSocks != nil,
-              homeSocks != nil || overlay.claudeHomeNodeName == nil || home != nil else {
+        guard overlay.claudeHomeTunnel == nil || homeTunnel != nil,
+              rawSocksValid,
+              homeTunnel != nil || homeSocks != nil || overlay.claudeHomeNodeName == nil || home != nil else {
             throw SingBoxError.unsupportedHomeRoute
         }
         if requiredCapabilities.contains("home"), home == nil, transport == nil { throw SingBoxError.unsupportedHomeRoute }
@@ -194,14 +197,54 @@ nonisolated extension ConfigPipeline {
         outbounds.append(["type": "selector", "tag": exitGroupName, "default": selected,
                           "outbounds": [selected] + choices.filter { $0 != selected }, "interrupt_exist_connections": true])
         outbounds.append(["type": "direct", "tag": "DIRECT"])
-        if let homeSocks {
-            outbounds.append(["type": "socks", "tag": homeResidentialProxyName, "version": "5",
-                              "server": homeSocks.host, "server_port": homeSocks.port,
-                              "username": homeSocks.username, "password": homeSocks.password,
-                              "network": "tcp", "detour": exitGroupName])
-        }
-        if let home {
-            outbounds.append(["type": "selector", "tag": claudeHomeGroupName, "outbounds": [home], "default": home])
+        let activeHomeTunnelExit: ProxyNode?
+        if let homeTunnel {
+            var homeChoices: [String] = []
+            for base in homeTunnel.exitBaseNames {
+                guard let exitNode = usable.first(where: { $0.type == .vless && $0.name == base }),
+                      let sni = exitNode.sni,
+                      let key = exitNode.realityPublicKey,
+                      let shortID = exitNode.realityShortId else {
+                    throw SingBoxError.unsupportedHomeRoute
+                }
+                let tag = "\(homeTunnelOutboundPrefix)\(exitNode.name)"
+                var outbound: [String: Any] = [
+                    "type": "vless", "tag": tag, "server": exitNode.server, "server_port": exitNode.port,
+                    "uuid": homeTunnel.clientUuid, "network": "tcp",
+                    "tls": ["enabled": true, "server_name": sni,
+                            "utls": ["enabled": true, "fingerprint": "chrome"],
+                            "reality": ["enabled": true, "public_key": key, "short_id": shortID]],
+                ]
+                if let flow = exitNode.flow { outbound["flow"] = flow }
+                outbounds.append(outbound)
+                homeChoices.append(tag)
+            }
+            activeHomeTunnelExit = selectedHomeTunnelExit(
+                selectedNodeName: selected,
+                tunnel: homeTunnel,
+                nodes: usable
+            )
+            guard let defaultExit = activeHomeTunnelExit, !homeChoices.isEmpty else {
+                throw SingBoxError.unsupportedHomeRoute
+            }
+            let defaultTag = "\(homeTunnelOutboundPrefix)\(defaultExit.name)"
+            outbounds.append([
+                "type": "selector", "tag": homeResidentialProxyName,
+                "default": defaultTag,
+                "outbounds": [defaultTag] + homeChoices.filter { $0 != defaultTag },
+                "interrupt_exist_connections": true,
+            ])
+        } else {
+            activeHomeTunnelExit = nil
+            if let homeSocks {
+                outbounds.append(["type": "socks", "tag": homeResidentialProxyName, "version": "5",
+                                  "server": homeSocks.host, "server_port": homeSocks.port,
+                                  "username": homeSocks.username, "password": homeSocks.password,
+                                  "network": "tcp", "detour": exitGroupName])
+            }
+            if let home {
+                outbounds.append(["type": "selector", "tag": claudeHomeGroupName, "outbounds": [home], "default": home])
+            }
         }
         if let plan {
             // No automatic direct-to-exit fallback or request replay.
@@ -414,6 +457,7 @@ nonisolated extension ConfigPipeline {
         let endpoints = try uniqueDialEndpoints(
             dialEndpoints(for: usable.first { $0.name == selected })
                 + dialEndpoints(for: usable.first { $0.name == home })
+                + dialEndpoints(for: activeHomeTunnelExit)
         )
         return OwnedSingBoxRuntime(runtimeJSON: data,
             runtimeSHA256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),

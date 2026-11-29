@@ -129,8 +129,13 @@ pub(super) async fn run_stages(
     // to the very node the Claude split-routing rules point at. A homeSocks5
     // upstream is dialed through the tunnel (dialer-proxy), so it never
     // joins this permit set.
-    let home_socks5 = routing.and_then(|routing| routing.home_socks5.as_ref());
-    let home_node = if home_socks5.is_some() {
+    let home_tunnel = routing.and_then(|routing| routing.home_tunnel.as_ref());
+    let home_socks5 = if home_tunnel.is_some() {
+        None
+    } else {
+        routing.and_then(|routing| routing.home_socks5.as_ref())
+    };
+    let home_node = if home_tunnel.is_some() || home_socks5.is_some() {
         None
     } else {
         routing
@@ -508,7 +513,7 @@ pub(super) async fn run_stages(
     if session_mode.uses_owned_graph() {
         return Ok(());
     }
-    let residential_target = if home_socks5.is_some() {
+    let residential_target = if home_tunnel.is_some() || home_socks5.is_some() {
         Some(config::HOME_SOCKS5_OUTBOUND_NAME.to_owned())
     } else {
         home_node.map(|home| home.name.clone())
@@ -539,6 +544,7 @@ pub(super) async fn run_stages(
         nodes.to_vec(),
         home_node.cloned(),
         home_socks5.cloned(),
+        home_tunnel.cloned(),
         secret,
         controller_port,
         mixed_port,

@@ -106,7 +106,7 @@ extension AppState {
                     capturedRoutingMode = try DesktopRoutingModeAdmission.admit(
                         held: self.connectionCoordinator.capturedRoutingMode,
                         saved: AppProfile.defaults.object(forKey: SettingsKey.desktopRoutingMode),
-                        homeAvailable: self.managedCatalogRouting?.homeSocks5 != nil
+                        homeAvailable: self.managedCatalogRouting?.hasResidentialHome == true
                     )
                 } catch {
                     self.errorMessage = error.localizedDescription
@@ -203,7 +203,9 @@ extension AppState {
                     "connect_requested",
                     details: [
                         "selected_exit": selectedExitName,
-                        "claude_home_route": self.managedCatalogRouting?.homeSocks5 != nil
+                        "claude_home_route": self.managedCatalogRouting?.homeTunnel != nil
+                            ? "homeTunnel"
+                            : self.managedCatalogRouting?.homeSocks5 != nil
                             ? "homeSocks5"
                             : self.managedCatalogRouting?.homeProxy != nil
                                 ? "homeProxy"
@@ -287,6 +289,7 @@ extension AppState {
                     claudeHomeNodeName: self.managedCatalogRouting?.homeProxy,
                     defaultNodeName: self.managedCatalogRouting?.defaultProxy,
                     claudeHomeSocks5: self.managedCatalogRouting?.homeSocks5,
+                    claudeHomeTunnel: self.managedCatalogRouting?.homeTunnel,
                     allowLocalNetworkDevices: capturedRoutingMode != "stable" || localNetwork.allow,
                     localNetworkDevicesGeneration: localNetwork.generation
                 )

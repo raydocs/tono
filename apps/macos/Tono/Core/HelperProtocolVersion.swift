@@ -564,7 +564,20 @@ nonisolated enum HelperProtocolVersion {
     ///   still expiring immediately if Core stops after running, and `/core/start`
     ///   re-derives `StrictRuntimeProof` from the admitted root snapshot when
     ///   strict intent is active and `strictProof` is missing.
-    static let current = "4.52.79"
+    /// - 4.52.79 → 4.52.80: Admit node-side residential `"Tono-Home-Residential"`
+    ///   `selector` + paired `"Tono-Home-<ExitBase>"` VLESS TCP outbounds (without
+    ///   `detour`, distinct `h:` UUID, and exact host/port/TLS/flow pairing with
+    ///   `"Tono-Exit"` VLESS exits) across Three-Tier, AI Home, and Stable
+    ///   runtime validation; gate `X-Tono-Accept: ..., node-home` on this floor.
+    static let current = "4.52.80"
+    static let nodeHomeMinimumVersion = "4.52.80"
+
+    static func supportsNodeHome(_ version: String?) -> Bool {
+        guard let version else { return false }
+        let parts = version.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 3 else { return false }
+        return (parts[0], parts[1], parts[2]) >= (4, 52, 80)
+    }
 }
 
 /// The root helper and generated Mihomo runtime must agree on one DNS

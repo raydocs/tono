@@ -480,6 +480,7 @@ nonisolated final class LocalTrafficAudit: @unchecked Sendable {
         }
         if selects(ConfigPipeline.claudeHomeGroupName)
             || selects(ConfigPipeline.homeResidentialProxyName)
+            || selects(ConfigPipeline.homeTunnelOutboundPrefix)
             || selects(ConfigPipeline.exitGroupName) {
             return "PROXIED"
         }

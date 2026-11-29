@@ -264,6 +264,8 @@ nonisolated struct ManagedExitCatalogCache: Codable, Sendable, Equatable {
     let sha256: String
     let updatedAt: Int?
     let routing: TonoExitCatalogRouting?
+    let routingDigestVersion: Int?
+    let routingSha256: String?
     /// The account this catalog was issued to. Decoded as optional so a cache
     /// written by an earlier build loads instead of being discarded on a decode
     /// failure — an unattributable cache is then refused by ownership, which is
@@ -276,6 +278,8 @@ nonisolated struct ManagedExitCatalogCache: Codable, Sendable, Equatable {
         sha256: String,
         updatedAt: Int?,
         routing: TonoExitCatalogRouting?,
+        routingDigestVersion: Int? = nil,
+        routingSha256: String? = nil,
         owner: String? = nil
     ) {
         self.revision = revision
@@ -283,6 +287,8 @@ nonisolated struct ManagedExitCatalogCache: Codable, Sendable, Equatable {
         self.sha256 = sha256
         self.updatedAt = updatedAt
         self.routing = routing
+        self.routingDigestVersion = routingDigestVersion
+        self.routingSha256 = routingSha256
         self.owner = owner
     }
 }

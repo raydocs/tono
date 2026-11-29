@@ -56,13 +56,16 @@ pub struct ExitCatalogResponse {
     /// ([`sanitize_routing`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<CatalogRouting>,
-    /// Freshness digest of `routing` ([`routing_digest`]), served only on the
-    /// per-account view. A routing-only rotation (rebind, unbind, SOCKS5
-    /// credential change) moves neither `revision` nor `sha256`, so this is
-    /// the third component of the install key. When present it must match
-    /// the served routing.
+    /// Freshness digest of `routing` ([`routing_digest`] / [`routing_digest_v2`]), served only on
+    /// the per-account view. A routing-only rotation (rebind, unbind, SOCKS5/homeTunnel
+    /// credential change) moves neither `revision` nor `sha256`, so this is the third component
+    /// of the install key. When present it must match the served routing.
     #[serde(rename = "routingSha256", default, skip_serializing_if = "Option::is_none")]
     pub routing_sha256: Option<String>,
+    /// Version of `routingSha256` (`None` or `Some(1)` = v1 3-field recipe, `Some(2)` = v2
+    /// 8-segment RFC §3.4 recipe covering `homeTunnel`).
+    #[serde(rename = "routingDigestVersion", default, skip_serializing_if = "Option::is_none")]
+    pub routing_digest_version: Option<u8>,
     /// A18 per-account permission for the same-node hy2 auto-switch
     /// ([`crate::hy2_switch`]). Missing is `false`. Outside `sha256` and
     /// `routingSha256`, so it is read from every 200, including an unchanged
@@ -73,11 +76,10 @@ pub struct ExitCatalogResponse {
 
 /// Split-routing directives from `GET exit-catalog`: `homeProxy` names the
 /// user's bound home-broadband node (Claude traffic exits there),
-/// `defaultProxy` the admin-designated fallback exit. `homeSocks5` is the
-/// cloud-assigned residential exit variant: full upstream credentials served
-/// only inside the bound user's own catalog. When both `homeSocks5` and
-/// `homeProxy` are present, `homeSocks5` takes precedence (see
-/// [`sanitize_routing`]).
+/// `defaultProxy` the admin-designated fallback exit, `homeSocks5` the legacy
+/// client-dialed residential SOCKS5 upstream, and `homeTunnel` the node-side
+/// residential `h:` VLESS directive (`homeTunnel` > `homeSocks5` > `homeProxy`
+/// precedence in [`sanitize_routing`]).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CatalogRouting {
     #[serde(rename = "homeProxy", default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +88,15 @@ pub struct CatalogRouting {
     pub default_proxy: Option<String>,
     #[serde(rename = "homeSocks5", default, skip_serializing_if = "Option::is_none")]
     pub home_socks5: Option<CatalogHomeSocks5>,
+    #[serde(rename = "homeTunnel", default, skip_serializing_if = "Option::is_none")]
+    pub home_tunnel: Option<CatalogHomeTunnel>,
+}
+
+impl CatalogRouting {
+    /// Whether this routing document carries a managed residential home hop (`homeTunnel` or `homeSocks5`).
+    pub fn has_residential_home(&self) -> bool {
+        self.home_tunnel.is_some() || self.home_socks5.is_some()
+    }
 }
 
 /// A cloud-assigned residential SOCKS5 upstream. The client dials it through
@@ -97,6 +108,20 @@ pub struct CatalogHomeSocks5 {
     pub port: u16,
     pub username: String,
     pub password: String,
+}
+
+/// A node-side residential egress directive (`X-Tono-Accept: ..., node-home`).
+/// Never carries residential SOCKS5 secrets; pairs a device-scoped `h:` VLESS
+/// UUID with the acknowledged catalog VLESS exit base names holding that user's
+/// residential outbound generation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogHomeTunnel {
+    #[serde(rename = "homeExitId")]
+    pub home_exit_id: String,
+    #[serde(rename = "clientUuid")]
+    pub client_uuid: String,
+    #[serde(rename = "exitBaseNames")]
+    pub exit_base_names: Vec<String>,
 }
 
 /// Maximum accepted length (in chars) of a routing proxy name.
@@ -129,23 +154,81 @@ pub fn sanitize_routing(
         Some(name.clone())
     }
     let mut dropped = Vec::new();
-    let home_socks5 = keep_socks5(&routing.home_socks5, &mut dropped);
-    // `homeSocks5` takes precedence over `homeProxy`: the control plane never
-    // sends both, but a hand-edited cache must degrade to exactly one home
-    // exit rather than a group the runtime builder has to arbitrate.
-    let home_proxy = if home_socks5.is_some() {
+    let home_tunnel = keep_home_tunnel(&routing.home_tunnel, nodes, &mut dropped);
+    // Precedence: `homeTunnel` > `homeSocks5` > `homeProxy` so an ambiguous
+    // hand-edited document degrades to a single residential home target.
+    let home_socks5 = if home_tunnel.is_some() {
+        None
+    } else {
+        keep_socks5(&routing.home_socks5, &mut dropped)
+    };
+    let home_proxy = if home_tunnel.is_some() || home_socks5.is_some() {
         None
     } else {
         keep(&routing.home_proxy, nodes, &mut dropped)
     };
     let default_proxy = keep(&routing.default_proxy, nodes, &mut dropped);
-    let sanitized = (home_proxy.is_some() || default_proxy.is_some() || home_socks5.is_some())
-        .then_some(CatalogRouting {
-            home_proxy,
-            default_proxy,
-            home_socks5,
-        });
+    let sanitized = (home_proxy.is_some()
+        || default_proxy.is_some()
+        || home_socks5.is_some()
+        || home_tunnel.is_some())
+    .then_some(CatalogRouting {
+        home_proxy,
+        default_proxy,
+        home_socks5,
+        home_tunnel,
+    });
     (sanitized, dropped)
+}
+
+fn keep_home_tunnel(
+    tunnel: &Option<CatalogHomeTunnel>,
+    nodes: &[ValidatedNode],
+    dropped: &mut Vec<String>,
+) -> Option<CatalogHomeTunnel> {
+    let tunnel = tunnel.as_ref()?;
+    let id_ok = !tunnel.home_exit_id.is_empty()
+        && tunnel.home_exit_id.len() <= 128
+        && !tunnel.home_exit_id.bytes().any(|b| b < 0x20 || b == 0x7F);
+    let uuid_bytes = tunnel.client_uuid.as_bytes();
+    let uuid_ok = uuid_bytes.len() == 36
+        && uuid_bytes[8] == b'-'
+        && uuid_bytes[13] == b'-'
+        && uuid_bytes[18] == b'-'
+        && uuid_bytes[23] == b'-'
+        && uuid::Uuid::parse_str(&tunnel.client_uuid).is_ok();
+    let mut unique_bases = Vec::with_capacity(tunnel.exit_base_names.len());
+    let mut seen_bases = std::collections::HashSet::with_capacity(tunnel.exit_base_names.len());
+    let mut bases_ok = !tunnel.exit_base_names.is_empty();
+    for base in &tunnel.exit_base_names {
+        let valid_base = !base.is_empty()
+            && base.chars().count() <= MAX_ROUTING_NAME_CHARS
+            && !base.bytes().any(|b| b < 0x20 || b == 0x7F || b == b',')
+            && nodes
+                .iter()
+                .any(|node| !node.is_hysteria2() && &node.name == base);
+        if !valid_base {
+            bases_ok = false;
+            break;
+        }
+        if seen_bases.insert(base.as_str()) {
+            unique_bases.push(base.clone());
+        }
+    }
+    if !id_ok || !uuid_ok || !bases_ok {
+        let marker = if id_ok {
+            tunnel.home_exit_id.clone()
+        } else {
+            "homeTunnel".to_string()
+        };
+        dropped.push(marker);
+        return None;
+    }
+    Some(CatalogHomeTunnel {
+        home_exit_id: tunnel.home_exit_id.clone(),
+        client_uuid: tunnel.client_uuid.clone(),
+        exit_base_names: unique_bases,
+    })
 }
 
 /// The residential upstream is a public address dialed through the tunnel,
@@ -186,7 +269,16 @@ pub(crate) fn validate_residential_routing(
     routing: &CatalogRouting,
     nodes: &[ValidatedNode],
 ) -> Result<(), CatalogError> {
-    if routing.home_socks5.is_some() {
+    if routing.home_tunnel.is_some() {
+        if keep_home_tunnel(&routing.home_tunnel, nodes, &mut Vec::new()).is_none() {
+            return Err(CatalogError::InvalidResponse);
+        }
+        if routing.home_socks5.is_some()
+            && keep_socks5(&routing.home_socks5, &mut Vec::new()).is_none()
+        {
+            return Err(CatalogError::InvalidResponse);
+        }
+    } else if routing.home_socks5.is_some() {
         if keep_socks5(&routing.home_socks5, &mut Vec::new()).is_none() {
             return Err(CatalogError::InvalidResponse);
         }
@@ -205,7 +297,7 @@ pub fn catalog_digest(yaml: &str) -> String {
 }
 
 /// Freshness digest of the routing document, the control plane's
-/// `routingSha256` recipe: home proxy, default proxy and the home SOCKS5
+/// `routingSha256` v1 recipe: home proxy, default proxy and the home SOCKS5
 /// (`host`, `port`, `username`, `password` joined by newlines) joined by
 /// newlines, SHA-256, base64url without padding. An absent document hashes
 /// as empty material, so an unbind moves the digest too.
@@ -226,6 +318,95 @@ pub fn routing_digest(routing: Option<&CatalogRouting>) -> String {
         socks5
     );
     catalog_digest(&material)
+}
+
+fn check_digest_field(value: &str, forbid_comma: bool) -> Result<(), CatalogError> {
+    if value.contains('\n') || value.contains('\u{001f}') || (forbid_comma && value.contains(',')) {
+        return Err(CatalogError::InvalidResponse);
+    }
+    Ok(())
+}
+
+/// Canonical 8-segment `\n`-joined `routingSha256` v2 preimage specified in RFC §3.4.
+pub fn routing_digest_v2_preimage(routing: Option<&CatalogRouting>) -> Result<String, CatalogError> {
+    let home_proxy = routing.and_then(|r| r.home_proxy.as_deref()).unwrap_or("");
+    let default_proxy = routing.and_then(|r| r.default_proxy.as_deref()).unwrap_or("");
+    check_digest_field(home_proxy, false)?;
+    check_digest_field(default_proxy, false)?;
+
+    let (s5_host, s5_port, s5_user, s5_pass) = match routing.and_then(|r| r.home_socks5.as_ref()) {
+        Some(s5) => {
+            if s5.port == 0 {
+                return Err(CatalogError::InvalidResponse);
+            }
+            check_digest_field(&s5.host, false)?;
+            check_digest_field(&s5.username, false)?;
+            check_digest_field(&s5.password, false)?;
+            (
+                s5.host.as_str(),
+                s5.port.to_string(),
+                s5.username.as_str(),
+                s5.password.as_str(),
+            )
+        }
+        None => ("", String::new(), "", ""),
+    };
+
+    let home_tunnel_field = match routing.and_then(|r| r.home_tunnel.as_ref()) {
+        Some(ht) => {
+            check_digest_field(&ht.home_exit_id, false)?;
+            check_digest_field(&ht.client_uuid, false)?;
+            // `BTreeSet<&str>` deduplicates and sorts by raw UTF-8 bytes, matching `compareUtf8Bytes`.
+            let mut unique_bases = std::collections::BTreeSet::new();
+            for name in &ht.exit_base_names {
+                check_digest_field(name, true)?;
+                unique_bases.insert(name.as_str());
+            }
+            let joined_bases: String = unique_bases.into_iter().collect::<Vec<_>>().join(",");
+            format!("{}\u{001f}{}\u{001f}{}", ht.home_exit_id, ht.client_uuid, joined_bases)
+        }
+        None => String::new(),
+    };
+
+    Ok([
+        "v2",
+        home_proxy,
+        default_proxy,
+        s5_host,
+        &s5_port,
+        s5_user,
+        s5_pass,
+        &home_tunnel_field,
+    ]
+    .join("\n"))
+}
+
+/// SHA-256 base64url (unpadded) of the RFC §3.4 v2 routing digest preimage.
+pub fn routing_digest_v2(routing: Option<&CatalogRouting>) -> Result<String, CatalogError> {
+    Ok(catalog_digest(&routing_digest_v2_preimage(routing)?))
+}
+
+/// Computes the expected `routingSha256` for `version` (`None`/`Some(1)` = v1, `Some(2)` = v2).
+/// Fails closed if `homeTunnel` appears under v1 or if `version` is unknown.
+pub fn routing_digest_for_version(
+    routing: Option<&CatalogRouting>,
+    version: Option<u8>,
+) -> Result<String, CatalogError> {
+    match version {
+        None | Some(1) => {
+            if routing.is_some_and(|r| r.home_tunnel.is_some()) {
+                return Err(CatalogError::InvalidResponse);
+            }
+            Ok(routing_digest(routing))
+        }
+        Some(2) => routing_digest_v2(routing),
+        Some(_) => Err(CatalogError::InvalidResponse),
+    }
+}
+
+/// Computes the expected `routingSha256` for an [`ExitCatalogResponse`].
+pub fn routing_digest_for_catalog(catalog: &ExitCatalogResponse) -> Result<String, CatalogError> {
+    routing_digest_for_version(catalog.routing.as_ref(), catalog.routing_digest_version)
 }
 
 /// Why a catalog (or its cache) was rejected.
@@ -260,10 +441,12 @@ pub fn validate_catalog(catalog: &ExitCatalogResponse) -> Result<Vec<ValidatedNo
     if catalog.sha256 != catalog_digest(&catalog.yaml) {
         return Err(CatalogError::InvalidResponse);
     }
+    let expected_routing = routing_digest_for_catalog(catalog)?;
     if let Some(served) = &catalog.routing_sha256
-        && *served != routing_digest(catalog.routing.as_ref()) {
-            return Err(CatalogError::InvalidResponse);
-        }
+        && *served != expected_routing
+    {
+        return Err(CatalogError::InvalidResponse);
+    }
     // 3. Parse and admit every node.
     let document: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(&catalog.yaml).map_err(|_| CatalogError::InvalidResponse)?;
@@ -336,10 +519,12 @@ impl CatalogTracker {
 
     /// Seed from a verified cached response, including its routing digest.
     pub fn from_cached(response: &ExitCatalogResponse) -> Self {
+        let routing = routing_digest_for_catalog(response)
+            .unwrap_or_else(|_| routing_digest(response.routing.as_ref()));
         Self {
             current_revision: response.revision,
             current_digest: Some(response.sha256.clone()),
-            current_routing: Some(routing_digest(response.routing.as_ref())),
+            current_routing: Some(routing),
         }
     }
 
@@ -372,7 +557,7 @@ impl CatalogTracker {
         if catalog.revision < self.current_revision {
             return Err(CatalogError::StaleRevision);
         }
-        let routing = routing_digest(catalog.routing.as_ref());
+        let routing = routing_digest_for_catalog(catalog)?;
         if catalog.revision == self.current_revision
             && self.current_digest.as_deref() == Some(catalog.sha256.as_str())
             && self.current_routing.as_deref() == Some(routing.as_str())
@@ -619,6 +804,7 @@ mod tests {
             updated_at: None,
             routing: None,
             routing_sha256: None,
+            routing_digest_version: None,
             hy2_auto_switch: false,
         }
     }
@@ -803,6 +989,7 @@ mod tests {
                 home_proxy: Some("Home 01".to_string()),
                 default_proxy: Some("US Reality 01".to_string()),
                 home_socks5: None,
+                home_tunnel: None,
             })
         );
         // Absent for unbound users; partial objects keep the other field None.
@@ -819,6 +1006,7 @@ mod tests {
                 home_proxy: Some("Home 01".to_string()),
                 default_proxy: None,
                 home_socks5: None,
+                home_tunnel: None,
             })
         );
         // The cached JSON keeps the directives verbatim.
@@ -835,6 +1023,7 @@ mod tests {
             home_proxy: Some("US Reality 01".to_string()),
             default_proxy: Some("US Reality 01".to_string()),
             home_socks5: None,
+            home_tunnel: None,
         };
         let (sanitized, dropped) = sanitize_routing(&routing, &nodes);
         assert_eq!(sanitized, Some(routing));
@@ -848,6 +1037,7 @@ mod tests {
             home_proxy: Some("No Such Node".to_string()),
             default_proxy: Some("US Reality 01".to_string()),
             home_socks5: None,
+            home_tunnel: None,
         };
         let (sanitized, dropped) = sanitize_routing(&routing, &nodes);
         assert_eq!(
@@ -856,6 +1046,7 @@ mod tests {
                 home_proxy: None,
                 default_proxy: Some("US Reality 01".to_string()),
                 home_socks5: None,
+                home_tunnel: None,
             })
         );
         assert_eq!(dropped, ["No Such Node".to_string()]);
@@ -865,6 +1056,7 @@ mod tests {
                 home_proxy: Some(bad.clone()),
                 default_proxy: None,
                 home_socks5: None,
+                home_tunnel: None,
             };
             let (sanitized, dropped) = sanitize_routing(&routing, &nodes);
             assert_eq!(sanitized, None, "{bad:?}");
@@ -876,6 +1068,7 @@ mod tests {
             home_proxy: Some(" US Reality 01 ".to_string()),
             default_proxy: None,
             home_socks5: None,
+            home_tunnel: None,
         };
         let (sanitized, dropped) = sanitize_routing(&routing, &nodes);
         assert_eq!(sanitized, None);
@@ -889,6 +1082,7 @@ mod tests {
             home_proxy: Some("No Such Node".to_string()),
             default_proxy: None,
             home_socks5: None,
+            home_tunnel: None,
         });
         assert_eq!(validate_catalog(&catalog), Err(CatalogError::InvalidResponse));
     }
@@ -902,6 +1096,7 @@ mod tests {
             home_proxy: Some("US Reality 01".to_string()),
             default_proxy: None,
             home_socks5: Some(upstream),
+            home_tunnel: None,
         });
         assert_eq!(validate_catalog(&catalog), Err(CatalogError::InvalidResponse));
     }
@@ -929,6 +1124,7 @@ mod tests {
                 home_proxy: None,
                 default_proxy: None,
                 home_socks5: Some(home_socks5()),
+                home_tunnel: None,
             })
         );
         let body = serde_json::to_string(&parsed).unwrap();
@@ -942,6 +1138,7 @@ mod tests {
             home_proxy: None,
             default_proxy: None,
             home_socks5: Some(home_socks5()),
+            home_tunnel: None,
         };
         let (sanitized, dropped) = sanitize_routing(&routing, &nodes);
         assert_eq!(sanitized, Some(routing));
@@ -953,6 +1150,7 @@ mod tests {
             home_proxy: None,
             default_proxy: None,
             home_socks5: Some(ipv4.clone()),
+            home_tunnel: None,
         };
         let (sanitized, dropped) = sanitize_routing(&routing, &nodes);
         assert_eq!(sanitized.unwrap().home_socks5, Some(ipv4));
@@ -976,6 +1174,7 @@ mod tests {
                 home_proxy: None,
                 default_proxy: None,
                 home_socks5: Some(bad.clone()),
+                home_tunnel: None,
             };
             let (sanitized, dropped) = sanitize_routing(&routing, &nodes);
             assert_eq!(sanitized, None, "{bad:?}");
@@ -997,6 +1196,7 @@ mod tests {
             home_proxy: Some("US Reality 01".to_string()),
             default_proxy: None,
             home_socks5: Some(home_socks5()),
+            home_tunnel: None,
         };
         let (sanitized, dropped) = sanitize_routing(&routing, &nodes);
         assert_eq!(
@@ -1005,6 +1205,7 @@ mod tests {
                 home_proxy: None,
                 default_proxy: None,
                 home_socks5: Some(home_socks5()),
+                home_tunnel: None,
             })
         );
         assert!(dropped.is_empty());
@@ -1378,5 +1579,155 @@ mod tests {
         let catalog = catalog_with_yaml(0, &format!("proxies: []{padding}"));
         cache.store(&catalog).unwrap();
         assert!(cache.load().is_some());
+    }
+
+    // ---- routingSha256 v2 shared vectors & homeTunnel contract ----
+
+    #[test]
+    fn routing_digest_v2_matches_shared_test_vectors() {
+        #[derive(Deserialize)]
+        struct VectorFile {
+            version: u8,
+            vectors: Vec<Vector>,
+        }
+        #[derive(Deserialize)]
+        struct Vector {
+            name: String,
+            routing: Option<CatalogRouting>,
+            preimage: String,
+            sha256: String,
+        }
+        let raw = include_str!("../../../../../tooling/scripts/tests/fixtures/routing-digest-v2-vectors.json");
+        let parsed: VectorFile = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.version, 2);
+        assert_eq!(parsed.vectors.len(), 7);
+        for v in &parsed.vectors {
+            let preimage = routing_digest_v2_preimage(v.routing.as_ref()).expect(&v.name);
+            assert_eq!(preimage, v.preimage, "preimage mismatch for {}", v.name);
+            let digest = routing_digest_v2(v.routing.as_ref()).expect(&v.name);
+            assert_eq!(digest, v.sha256, "sha256 mismatch for {}", v.name);
+        }
+    }
+
+    #[test]
+    fn routing_digest_v2_rejects_control_chars_commas_and_unsupported_versions() {
+        let valid_tunnel = CatalogHomeTunnel {
+            home_exit_id: "he-1".into(),
+            client_uuid: "11111111-2222-4333-8444-555555555555".into(),
+            exit_base_names: vec!["Los Angeles · Mesa".into()],
+        };
+        let mut newline_id = CatalogRouting::default();
+        newline_id.home_tunnel = Some(CatalogHomeTunnel {
+            home_exit_id: "he\n1".into(),
+            ..valid_tunnel.clone()
+        });
+        assert_eq!(routing_digest_v2(Some(&newline_id)), Err(CatalogError::InvalidResponse));
+
+        let mut sep_uuid = CatalogRouting::default();
+        sep_uuid.home_tunnel = Some(CatalogHomeTunnel {
+            client_uuid: "1111\u{001f}2222".into(),
+            ..valid_tunnel.clone()
+        });
+        assert_eq!(routing_digest_v2(Some(&sep_uuid)), Err(CatalogError::InvalidResponse));
+
+        let mut comma_base = CatalogRouting::default();
+        comma_base.home_tunnel = Some(CatalogHomeTunnel {
+            exit_base_names: vec!["Los Angeles, Mesa".into()],
+            ..valid_tunnel.clone()
+        });
+        assert_eq!(routing_digest_v2(Some(&comma_base)), Err(CatalogError::InvalidResponse));
+
+        let tunnel_routing = CatalogRouting {
+            home_tunnel: Some(valid_tunnel),
+            ..Default::default()
+        };
+        assert_eq!(
+            routing_digest_for_version(Some(&tunnel_routing), Some(1)),
+            Err(CatalogError::InvalidResponse)
+        );
+        assert_eq!(
+            routing_digest_for_version(Some(&tunnel_routing), Some(3)),
+            Err(CatalogError::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn home_tunnel_validation_requires_vless_exits_and_valid_v2_digest() {
+        let yaml = format!(
+            "proxies:\n{}\n{}",
+            NODE_YAML,
+            NODE_YAML
+                .replace("US Reality 01", "US Reality 01 · hy2")
+                .replace("type: vless", "type: hysteria2")
+                .replace("uuid: \"9e107d9d-372b-4c81-8d2b-3f2d0a1b2c3d\"", "password: \"9e107d9d-372b-4c81-8d2b-3f2d0a1b2c3d\"\n    fingerprint: \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"")
+                .replace("network: tcp", "network: udp")
+        );
+        let mut catalog = catalog_with_yaml(4, &yaml);
+        let valid_routing = CatalogRouting {
+            home_tunnel: Some(CatalogHomeTunnel {
+                home_exit_id: "he-1".into(),
+                client_uuid: "22222222-3333-4444-8555-666666666666".into(),
+                exit_base_names: vec!["US Reality 01".into(), "US Reality 01".into()],
+            }),
+            ..Default::default()
+        };
+        catalog.routing = Some(valid_routing.clone());
+        catalog.routing_digest_version = Some(2);
+        catalog.routing_sha256 = Some(routing_digest_v2(Some(&valid_routing)).unwrap());
+        let nodes = validate_catalog(&catalog).unwrap();
+        let (sanitized, dropped) = sanitize_routing(&valid_routing, &nodes);
+        assert!(dropped.is_empty());
+        assert_eq!(
+            sanitized.unwrap().home_tunnel.unwrap().exit_base_names,
+            vec!["US Reality 01".to_string()]
+        );
+
+        // Missing v2 version fails closed.
+        let mut v1_catalog = catalog.clone();
+        v1_catalog.routing_digest_version = None;
+        assert_eq!(validate_catalog(&v1_catalog), Err(CatalogError::InvalidResponse));
+
+        // Empty exitBaseNames fails closed.
+        let mut empty_bases = catalog.clone();
+        let r_empty = CatalogRouting {
+            home_tunnel: Some(CatalogHomeTunnel {
+                home_exit_id: "he-1".into(),
+                client_uuid: "22222222-3333-4444-8555-666666666666".into(),
+                exit_base_names: vec![],
+            }),
+            ..Default::default()
+        };
+        empty_bases.routing_sha256 = Some(routing_digest_v2(Some(&r_empty)).unwrap());
+        empty_bases.routing = Some(r_empty);
+        assert_eq!(validate_catalog(&empty_bases), Err(CatalogError::InvalidResponse));
+
+        // Hysteria2-only or unknown exit name fails closed.
+        for bad_base in ["US Reality 01 · hy2", "Missing Exit"] {
+            let mut bad_catalog = catalog.clone();
+            let r_bad = CatalogRouting {
+                home_tunnel: Some(CatalogHomeTunnel {
+                    home_exit_id: "he-1".into(),
+                    client_uuid: "22222222-3333-4444-8555-666666666666".into(),
+                    exit_base_names: vec![bad_base.into()],
+                }),
+                ..Default::default()
+            };
+            bad_catalog.routing_sha256 = Some(routing_digest_v2(Some(&r_bad)).unwrap());
+            bad_catalog.routing = Some(r_bad);
+            assert_eq!(validate_catalog(&bad_catalog), Err(CatalogError::InvalidResponse));
+        }
+
+        // `homeTunnel` overrides `homeSocks5` / `homeProxy` cleanly in `sanitize_routing`.
+        let mixed = CatalogRouting {
+            home_proxy: Some("US Reality 01".into()),
+            home_socks5: Some(home_socks5()),
+            home_tunnel: valid_routing.home_tunnel.clone(),
+            ..Default::default()
+        };
+        let (sanitized_mixed, _) = sanitize_routing(&mixed, &nodes);
+        let sanitized_mixed = sanitized_mixed.unwrap();
+        assert!(sanitized_mixed.home_tunnel.is_some());
+        assert_eq!(sanitized_mixed.home_socks5, None);
+        assert_eq!(sanitized_mixed.home_proxy, None);
     }
 }

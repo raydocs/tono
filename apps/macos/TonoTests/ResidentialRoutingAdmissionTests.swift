@@ -40,4 +40,172 @@ final class ResidentialRoutingAdmissionTests: XCTestCase {
         XCTAssertNil(decoded.routing?.homeSocks5)
         XCTAssertNil(decoded.routing?.defaultProxy)
     }
+
+    private struct RoutingDigestV2VectorFile: Decodable {
+        struct Vector: Decodable {
+            let name: String
+            let routing: TonoExitCatalogRouting?
+            let preimage: String
+            let sha256: String
+        }
+
+        let version: Int
+        let vectors: [Vector]
+    }
+
+    @MainActor
+    func testSharedRoutingDigestV2VectorsMatchPreimageAndHashAndRejectInvalidInputs() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let fixtureURL = root.appendingPathComponent("tooling/scripts/tests/fixtures/routing-digest-v2-vectors.json")
+        let parsed = try JSONDecoder().decode(RoutingDigestV2VectorFile.self, from: Data(contentsOf: fixtureURL))
+        XCTAssertEqual(parsed.version, 2)
+        XCTAssertEqual(parsed.vectors.count, 7)
+
+        for vector in parsed.vectors {
+            let preimage = try AppState.catalogRoutingV2Preimage(routing: vector.routing)
+            XCTAssertEqual(preimage, vector.preimage, "preimage mismatch for \(vector.name)")
+            let digest = try AppState.catalogRoutingDigestV2(routing: vector.routing)
+            XCTAssertEqual(digest, vector.sha256, "sha256 mismatch for \(vector.name)")
+            XCTAssertEqual(
+                try AppState.verifiedCatalogRoutingToken(
+                    routing: vector.routing,
+                    version: 2,
+                    servedDigest: vector.sha256
+                ),
+                vector.sha256,
+                "verifiedCatalogRoutingToken failed for \(vector.name)"
+            )
+        }
+
+        let validTunnel = TonoExitCatalogHomeTunnel(
+            homeExitId: "he-1",
+            clientUuid: "11111111-2222-4333-8444-555555555555",
+            exitBaseNames: ["Los Angeles · Mesa"]
+        )
+        XCTAssertThrowsError(try AppState.catalogRoutingDigestV2(routing: .init(
+            homeTunnel: .init(homeExitId: "he\n1", clientUuid: validTunnel.clientUuid, exitBaseNames: validTunnel.exitBaseNames)
+        )))
+        XCTAssertThrowsError(try AppState.catalogRoutingDigestV2(routing: .init(
+            homeTunnel: .init(homeExitId: "he\u{001F}1", clientUuid: validTunnel.clientUuid, exitBaseNames: validTunnel.exitBaseNames)
+        )))
+        XCTAssertThrowsError(try AppState.catalogRoutingDigestV2(routing: .init(
+            homeTunnel: .init(homeExitId: validTunnel.homeExitId, clientUuid: validTunnel.clientUuid, exitBaseNames: ["Los Angeles, Mesa"])
+        )))
+        XCTAssertThrowsError(try AppState.verifiedCatalogRoutingToken(
+            routing: .init(homeTunnel: validTunnel),
+            version: nil,
+            servedDigest: nil
+        ))
+        XCTAssertThrowsError(try AppState.verifiedCatalogRoutingToken(
+            routing: .init(homeTunnel: validTunnel),
+            version: 1,
+            servedDigest: nil
+        ))
+        XCTAssertThrowsError(try AppState.verifiedCatalogRoutingToken(
+            routing: .init(homeTunnel: validTunnel),
+            version: 3,
+            servedDigest: nil
+        ))
+        let expected = try AppState.catalogRoutingDigestV2(routing: .init(homeTunnel: validTunnel))
+        XCTAssertThrowsError(try AppState.verifiedCatalogRoutingToken(
+            routing: .init(homeTunnel: validTunnel),
+            version: 2,
+            servedDigest: expected + "-tampered"
+        ))
+    }
+
+    private func fixtureVLESSNode(name: String, server: String, port: Int = 443, uuid: String = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa") throws -> ProxyNode {
+        let yaml = """
+        proxies:
+          - name: \(name)
+            type: vless
+            server: \(server)
+            port: \(port)
+            uuid: \(uuid)
+            tls: true
+            sni: www.microsoft.com
+            flow: xtls-rprx-vision
+            network: tcp
+            reality-opts:
+              public-key: "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"
+              short-id: "0123456789abcdef"
+        """
+        return try XCTUnwrap(ConfigParser.parseSubscription(yaml).first)
+    }
+
+    private func fixtureHY2Node(name: String, server: String, port: Int = 8443) throws -> ProxyNode {
+        let spki = Data(repeating: 0xcd, count: 32).base64EncodedString()
+        let yaml = """
+        proxies:
+          - name: \(name)
+            type: hysteria2
+            server: \(server)
+            port: \(port)
+            password: 11111111-1111-4111-8111-111111111111
+            sni: exit.example.com
+            fingerprint: \(String(repeating: "ab", count: 32))
+            certificate-public-key-sha256: "\(spki)"
+        """
+        return try XCTUnwrap(ConfigParser.parseSubscription(yaml).first)
+    }
+
+    func testValidatedHomeTunnelRejectsEmptyUnknownHY2OrReusedUUID() throws {
+        let vless = try fixtureVLESSNode(name: "Exit One", server: "93.184.216.34")
+        let hy2 = try fixtureHY2Node(name: "Exit One · hy2", server: "93.184.216.34")
+        let nodes = [vless, hy2]
+        let hUuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "", clientUuid: hUuid, exitBaseNames: ["Exit One"]),
+            nodes: nodes
+        ))
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-1", clientUuid: hUuid, exitBaseNames: []),
+            nodes: nodes
+        ))
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-1", clientUuid: hUuid, exitBaseNames: ["Exit One · hy2"]),
+            nodes: nodes
+        ))
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-1", clientUuid: hUuid, exitBaseNames: ["Missing"]),
+            nodes: nodes
+        ))
+        XCTAssertNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-1", clientUuid: "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", exitBaseNames: ["Exit One"]),
+            nodes: nodes
+        ))
+        XCTAssertThrowsError(try ConfigPipeline.validateRequiredResidentialRouting(
+            .init(homeTunnel: .init(homeExitId: "exit-1", clientUuid: vless.uuid ?? "", exitBaseNames: ["Exit One"])),
+            nodes: nodes
+        ))
+        XCTAssertNotNil(ConfigPipeline.validatedHomeTunnel(
+            .init(homeExitId: "exit-1", clientUuid: hUuid, exitBaseNames: ["Exit One"]),
+            nodes: nodes
+        ))
+    }
+
+    @MainActor
+    func testClaudeHomeDialEndpointsDeduplicatesSameVLESSAndKeepsTCPAlongsideHY2() throws {
+        let vless = try fixtureVLESSNode(name: "Exit One", server: "93.184.216.34", port: 443)
+        let hy2 = try fixtureHY2Node(name: "Exit One · hy2", server: "93.184.216.34", port: 8443)
+        let app = AppState()
+        app.proxyRegions = [ProxyRegion(id: AppState.managedCatalogRegionID, name: "TONO CLOUD", nodes: [vless, hy2])]
+        app.managedCatalogRouting = TonoExitCatalogRouting(
+            homeTunnel: .init(
+                homeExitId: "exit-1",
+                clientUuid: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                exitBaseNames: ["Exit One"]
+            )
+        )
+        XCTAssertEqual(app.claudeHomeDialEndpoints(excluding: vless), [])
+        XCTAssertEqual(
+            app.claudeHomeDialEndpoints(excluding: hy2),
+            [.init(host: "93.184.216.34", port: 443, transport: "tcp")]
+        )
+    }
 }

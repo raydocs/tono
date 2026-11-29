@@ -6232,3 +6232,73 @@ async fn sing_box_direct_tcp_addresses_and_custom_ports_require_signed_policy_an
     cleanup().await;
     Ok(())
 }
+
+#[tokio::test]
+#[serial]
+async fn strict_start_admits_paired_home_tunnel_and_deduplicates_vless_endpoints() -> Result<()> {
+    cleanup().await;
+    let mut strict_doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../../tooling/scripts/sing-box/runtime-template.json"
+    ))?;
+    let graph = crate::three_tier::graph(
+        "Tono-Home-Residential",
+        "Ethernet 7",
+        "198.18.176.0/20",
+    )
+    .map_err(anyhow::Error::msg)?;
+    strict_doc["route"] = graph["route"].clone();
+    strict_doc["dns"] = graph["dns"].clone();
+    strict_doc["inbounds"][0]["interface_name"] = serde_json::json!("Tono");
+    strict_doc["inbounds"][0]["route_exclude_address"] = serde_json::json!(["93.184.216.34/32"]);
+    strict_doc["experimental"]["clash_api"]["external_controller"] = serde_json::json!("127.0.0.1:9097");
+    strict_doc["experimental"]["clash_api"]["secret"] = serde_json::json!("11".repeat(32));
+    strict_doc["outbounds"] = serde_json::json!([
+        {
+            "type": "vless",
+            "tag": "Fixture Alpha",
+            "server": "93.184.216.34",
+            "server_port": 443,
+            "uuid": "00000000-0000-4000-8000-000000000000",
+            "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
+                    "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}
+        },
+        {"type":"selector","tag":"Tono-Exit","outbounds":["Fixture Alpha"],"default":"Fixture Alpha"},
+        {
+            "type": "vless",
+            "tag": "Tono-Home-Fixture Alpha",
+            "server": "93.184.216.34",
+            "server_port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "tcp",
+            "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
+                    "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}
+        },
+        {
+            "type": "selector",
+            "tag": "Tono-Home-Residential",
+            "outbounds": ["Tono-Home-Fixture Alpha"],
+            "default": "Tono-Home-Fixture Alpha",
+            "interrupt_exist_connections": true
+        },
+        graph["direct_outbound"].clone()
+    ]);
+    let bundle = crate::RuntimeBundle {
+        yaml: strict_doc.to_string(),
+        assets: Vec::new(),
+        core_path: "/opt/tono/sing-box".to_owned(),
+        remote_providers: Vec::new(),
+    };
+    let contract = admit_strict_start(&bundle, "session-token", true)
+        .await?
+        .expect("strict runtime returns contract");
+    assert_eq!(
+        contract.exit_endpoints,
+        vec![ProxyEndpoint {
+            ip: "93.184.216.34".into(),
+            port: 443,
+            protocol: crate::ProxyProtocol::Tcp,
+        }]
+    );
+    cleanup().await;
+    Ok(())
+}

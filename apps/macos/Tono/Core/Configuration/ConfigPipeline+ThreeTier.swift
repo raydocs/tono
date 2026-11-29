@@ -11,7 +11,8 @@ nonisolated extension ConfigPipeline {
         fakeIPSlot: Int = 0,
         variant: ThreeTierRoutingContract.Variant = .threeTier
     ) throws -> OwnedSingBoxRuntime {
-        guard overlay.claudeHomeSocks5 != nil, overlay.tonoTransport == nil else { throw SingBoxError.unsupportedPolicy }
+        guard (overlay.claudeHomeSocks5 != nil || overlay.claudeHomeTunnel != nil),
+              overlay.tonoTransport == nil else { throw SingBoxError.unsupportedPolicy }
         let compiled = try buildSingBoxRuntime(overlay: overlay, nodes: nodes, directPlan: nil, fakeIPSlot: fakeIPSlot)
         guard var runtime = try JSONSerialization.jsonObject(with: compiled.runtimeJSON) as? [String: Any],
               var outbounds = runtime["outbounds"] as? [[String: Any]],
@@ -20,10 +21,12 @@ nonisolated extension ConfigPipeline {
         let graph = try ThreeTierRoutingContract.graph(home: homeResidentialProxyName,
             physicalInterface: physicalInterface, fakeRange: fakeRange, variant: variant)
         let directTag = variant == .threeTier ? ThreeTierRoutingContract.direct : ThreeTierRoutingContract.aiHomeDirect
-        // Only the selected cloud selector survives. In particular, do not
+        // Only the cloud & residential selectors survive. In particular, do not
         // carry stable LAN/direct or a Home alias into a different graph.
         outbounds.removeAll { $0["type"] as? String == "direct"
-            || ($0["type"] as? String == "selector" && $0["tag"] as? String != exitGroupName) }
+            || ($0["type"] as? String == "selector"
+                && $0["tag"] as? String != exitGroupName
+                && $0["tag"] as? String != homeResidentialProxyName) }
         guard !outbounds.contains(where: { $0["tag"] as? String == directTag }),
               let direct = graph["direct_outbound"] as? [String: Any] else { throw SingBoxError.unsupportedPolicy }
         outbounds.append(direct)

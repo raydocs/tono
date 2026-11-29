@@ -1044,6 +1044,46 @@ fn home_proxy_permits_keep_same_address_with_different_protocols() {
 }
 
 #[test]
+fn home_tunnel_permits_deduplicate_same_vless_exit_and_keep_tcp_beside_hy2() {
+    use tono_service_protocol::{ProxyEndpoint, ProxyProtocol};
+    let vless = node();
+    let mut hy2 = hy2_node();
+    hy2.port = vless.port;
+    let routing = tono_core::CatalogRouting {
+        home_tunnel: Some(tono_core::CatalogHomeTunnel {
+            home_exit_id: "exit-us".into(),
+            client_uuid: "11111111-2222-4333-8444-555555555555".into(),
+            exit_base_names: vec![vless.name.clone()],
+        }),
+        ..Default::default()
+    };
+    let nodes = vec![vless.clone(), hy2.clone()];
+    assert_eq!(
+        super::proxy_endpoints_for(&vless, &nodes, Some(&routing)),
+        vec![ProxyEndpoint {
+            ip: "203.0.113.7".into(),
+            port: 8443,
+            protocol: ProxyProtocol::Tcp,
+        }]
+    );
+    assert_eq!(
+        super::proxy_endpoints_for(&hy2, &nodes, Some(&routing)),
+        vec![
+            ProxyEndpoint {
+                ip: "203.0.113.7".into(),
+                port: 8443,
+                protocol: ProxyProtocol::Udp,
+            },
+            ProxyEndpoint {
+                ip: "203.0.113.7".into(),
+                port: 8443,
+                protocol: ProxyProtocol::Tcp,
+            },
+        ]
+    );
+}
+
+#[test]
 fn dns_warnings_do_not_tear_down_a_live_tunnel() {
     // The Service reports these on operations that SUCCEEDED. Judging them unhealthy costs
     // two samples and then a full teardown, so a machine that can never verify its DNS
@@ -2691,6 +2731,7 @@ async fn suffix_only_direct_policy_skips_before_runtime_staging() {
         &state,
         &node,
         std::slice::from_ref(&node),
+        None,
         None,
         None,
         generation,

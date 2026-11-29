@@ -719,6 +719,7 @@ extension AppState {
             claudeHomeNodeName: managedCatalogRouting?.homeProxy,
             defaultNodeName: managedCatalogRouting?.defaultProxy,
             claudeHomeSocks5: managedCatalogRouting?.homeSocks5,
+            claudeHomeTunnel: managedCatalogRouting?.homeTunnel,
             allowLocalNetworkDevices: localNetwork.allow,
             localNetworkDevicesGeneration: localNetwork.generation
         )

@@ -121,6 +121,38 @@ pub const CLAUDE_HOME_GROUP_NAME: &str = "Tono-Claude-Home";
 /// (`dialer-proxy`), so the chain hop follows the user's node selection and
 /// the VPS needs no change.
 pub const HOME_SOCKS5_OUTBOUND_NAME: &str = "Tono-Home-Residential";
+/// Reserved prefix for per-exit hidden VLESS outbounds emitted by `homeTunnel`
+/// (`Tono-Home-<ExitBase>`). Catalog nodes may never carry this prefix.
+pub const HOME_TUNNEL_OUTBOUND_PREFIX: &str = "Tono-Home-";
+
+/// Resolve the active VLESS catalog exit node that `Tono-Home-Residential`
+/// defaults to when `homeTunnel` is in force. Strips any `" · hy2"` transport
+/// suffix on `selected`, prefers that matching VLESS exit when listed in
+/// `tunnel.exit_base_names`, and otherwise falls back to the first listed
+/// VLESS exit in catalog-acknowledged order.
+pub fn select_home_tunnel_exit<'a>(
+    selected: &str,
+    nodes: &'a [ValidatedNode],
+    tunnel: &crate::catalog::CatalogHomeTunnel,
+) -> Option<&'a ValidatedNode> {
+    let selected_base = crate::node::catalog_base_name(selected);
+    let mut first_vless = None;
+    for base in &tunnel.exit_base_names {
+        let Some(candidate) = nodes
+            .iter()
+            .find(|node| !node.is_hysteria2() && node.name == *base)
+        else {
+            continue;
+        };
+        if candidate.name == selected_base {
+            return Some(candidate);
+        }
+        if first_vless.is_none() {
+            first_vless = Some(candidate);
+        }
+    }
+    first_vless
+}
 
 /// DoH resolvers pinned through the exit group; the `#Tono-Exit` fragment
 /// routes the lookups through the tunnel. Mihomo races every `nameserver`
@@ -446,6 +478,7 @@ pub fn build_owned_runtime_with_ports(
             home_proxy: home_proxy.map(str::to_owned),
             default_proxy: None,
             home_socks5: home_socks5.cloned(),
+            home_tunnel: None,
         },
         nodes,
     ).map_err(|_| ConfigError::ResidentialRouteUnavailable)?;

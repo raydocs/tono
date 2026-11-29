@@ -14,7 +14,7 @@ use crate::tono::{
 use super::{
     Attempt, BoxedTask, attempt_for_generation, fail_connect, seed_autostart_after_connect,
 };
-use super::controller::{controller_client, controller_url, fetch_connections, select_exit_group};
+use super::controller::{controller_client, controller_url, fetch_connections, select_exit_group, select_proxy_group};
 use super::endpoints::{proxy_endpoints_for, unique_proxy_endpoints};
 use super::probes::verify_tun_data_plane;
 use super::reconnect::schedule_reconnect_for_generation;
@@ -270,6 +270,34 @@ pub async fn switch_selected_node(
         cold_switch_selected_node(state, app, generation, guard).await;
         return;
     }
+    let home_tunnel_switch = routing
+        .as_ref()
+        .and_then(|routing| routing.home_tunnel.as_ref())
+        .map(|tunnel| {
+            let old_home = tono_core::select_home_tunnel_exit(&previous_dial, &nodes, tunnel);
+            let new_home = tono_core::select_home_tunnel_exit(&next_name, &nodes, tunnel);
+            (
+                old_home.map(|home| (home.name.clone(), home.server)),
+                new_home.map(|home| (home.name.clone(), home.server)),
+            )
+        });
+    let home_switch_tags = match home_tunnel_switch {
+        Some((Some((old_name, old_ip)), Some((new_name, new_ip)))) if old_name != new_name => {
+            if old_ip != new_ip {
+                cold_switch_selected_node(state, app, generation, guard).await;
+                return;
+            }
+            Some((
+                format!("{}{}", tono_core::HOME_TUNNEL_OUTBOUND_PREFIX, old_name),
+                format!("{}{}", tono_core::HOME_TUNNEL_OUTBOUND_PREFIX, new_name),
+            ))
+        }
+        Some((old_home, new_home)) if old_home != new_home => {
+            cold_switch_selected_node(state, app, generation, guard).await;
+            return;
+        }
+        _ => None,
+    };
     let old_endpoints = previous
         .as_ref()
         .map(|node| proxy_endpoints_for(node, &nodes, routing.as_ref()))
@@ -324,8 +352,37 @@ pub async fn switch_selected_node(
         cold_switch_selected_node(state, app, generation, guard).await;
         return;
     }
+    if let Some((_, new_home_tag)) = &home_switch_tags {
+        if let Err(error) = select_proxy_group(
+            &secret,
+            port,
+            tono_core::config::HOME_SOCKS5_OUTBOUND_NAME,
+            new_home_tag,
+        )
+        .await
+        {
+            logging!(
+                warn,
+                Type::Service,
+                "Tono: home selector switch failed ({error}); falling back to cold switch"
+            );
+            let _ = select_exit_group(&secret, port, &previous_dial).await;
+            let _ = service::tono_replace_proxy_endpoints(&session, old_endpoints).await;
+            cold_switch_selected_node(state, app, generation, guard).await;
+            return;
+        }
+    }
     if state.lock().await.connect_generation != generation {
         let _ = select_exit_group(&secret, port, &previous_dial).await;
+        if let Some((old_home_tag, _)) = &home_switch_tags {
+            let _ = select_proxy_group(
+                &secret,
+                port,
+                tono_core::config::HOME_SOCKS5_OUTBOUND_NAME,
+                old_home_tag,
+            )
+            .await;
+        }
         let _ = service::tono_replace_proxy_endpoints(&session, old_endpoints).await;
         return;
     }
@@ -344,6 +401,16 @@ pub async fn switch_selected_node(
             }
             anyhow::ensure!(state.lock().await.connect_generation == generation, "switch retired");
             select_exit_group(&secret, port, &previous_dial).await.map_err(anyhow::Error::msg)?;
+            if let Some((old_home_tag, _)) = &home_switch_tags {
+                select_proxy_group(
+                    &secret,
+                    port,
+                    tono_core::config::HOME_SOCKS5_OUTBOUND_NAME,
+                    old_home_tag,
+                )
+                .await
+                .map_err(anyhow::Error::msg)?;
+            }
             verify_tun_data_plane().await.map_err(anyhow::Error::msg)?;
             anyhow::ensure!(state.lock().await.connect_generation == generation, "switch retired");
             service::tono_replace_proxy_endpoints(&session, old_endpoints.clone()).await?;
@@ -359,6 +426,9 @@ pub async fn switch_selected_node(
     }
 
     close_connections_bound_to(&state, generation, &previous_dial).await;
+    if let Some((old_home_tag, _)) = &home_switch_tags {
+        close_connections_bound_to(&state, generation, old_home_tag).await;
+    }
     if state.lock().await.connect_generation != generation {
         return;
     }

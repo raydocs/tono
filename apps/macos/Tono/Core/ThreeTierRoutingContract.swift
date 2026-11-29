@@ -8683,21 +8683,12 @@ nonisolated enum ThreeTierRoutingContract {
         let direct = variant == .threeTier ? Self.direct : aiHomeDirect
         guard routingMode(of: runtime) == (variant == .threeTier ? "three-tier" : "ai-home"),
               let outbounds = runtime["outbounds"] as? [[String: Any]],
-              let home = outbounds.first(where: { $0["type"] as? String == "socks" }),
-              outbounds.filter({ $0["type"] as? String == "socks" }).count == 1,
-              let homeTag = home["tag"] as? String, homeTag == "Tono-Home-Residential",
-              let host = home["server"] as? String, publicIPv4(host) || publicHostname(host),
-              home["version"] as? String == "5", home["detour"] as? String == "Tono-Exit",
-              let username = home["username"] as? String, !username.isEmpty, username.utf8.count <= 4096,
-              let password = home["password"] as? String, !password.isEmpty, password.utf8.count <= 4096,
-              let port = home["server_port"] as? Int, (1...65535).contains(port),
-              let portNumber = home["server_port"] as? NSNumber, CFGetTypeID(portNumber) != CFBooleanGetTypeID(),
               let directOutbound = outbounds.first(where: { $0["tag"] as? String == direct }),
               let interface = directOutbound["bind_interface"] as? String,
               outbounds.filter({ $0["type"] as? String == "direct" }).count == 1,
               let dns = runtime["dns"] as? [String: Any], let servers = dns["servers"] as? [[String: Any]],
               let fakeRange = servers.first?["inet4_range"] as? String,
-              let expected = try? graph(home: homeTag, physicalInterface: interface, fakeRange: fakeRange,
+              let expected = try? graph(home: "Tono-Home-Residential", physicalInterface: interface, fakeRange: fakeRange,
                                         variant: variant),
               let route = runtime["route"] as? [String: Any], let expectedRoute = expected["route"] as? [String: Any],
               let expectedDNS = expected["dns"] as? [String: Any],
@@ -8705,22 +8696,111 @@ nonisolated enum ThreeTierRoutingContract {
               NSDictionary(dictionary: route).isEqual(to: expectedRoute),
               NSDictionary(dictionary: dns).isEqual(to: expectedDNS),
               NSDictionary(dictionary: directOutbound).isEqual(to: expectedDirect) else { return false }
-        let expectedHome: [String: Any] = ["type": "socks", "tag": homeTag, "server": host,
-            "server_port": port, "version": "5", "username": username, "password": password,
-            "network": "tcp", "detour": "Tono-Exit"]
-        guard NSDictionary(dictionary: home).isEqual(to: expectedHome),
-              outbounds.filter({ $0["type"] as? String == "selector" }).count == 1,
-              let exit = outbounds.first(where: { $0["tag"] as? String == "Tono-Exit" }),
-              exit["type"] as? String == "selector", let choices = exit["outbounds"] as? [String], !choices.isEmpty,
-              let selected = exit["default"] as? String, choices.contains(selected),
-              choices.allSatisfy({ name in outbounds.contains(where: {
-                  $0["tag"] as? String == name && ["vless", "hysteria2"].contains($0["type"] as? String ?? "")
-              }) }) else { return false }
         let tags = outbounds.compactMap { $0["tag"] as? String }
         guard tags.count == outbounds.count, Set(tags).count == tags.count else { return false }
-        return outbounds.allSatisfy {
+        guard outbounds.allSatisfy({
             ["vless", "hysteria2", "socks", "selector", "direct"].contains($0["type"] as? String ?? "")
+        }) else { return false }
+        guard let exit = outbounds.first(where: { $0["tag"] as? String == "Tono-Exit" }),
+              exit["type"] as? String == "selector",
+              let choices = exit["outbounds"] as? [String], !choices.isEmpty,
+              let selected = exit["default"] as? String, choices.contains(selected),
+              choices.allSatisfy({ name in
+                  !name.hasPrefix("Tono-Home-") && outbounds.contains(where: {
+                      $0["tag"] as? String == name && ["vless", "hysteria2"].contains($0["type"] as? String ?? "")
+                  })
+              }) else { return false }
+        let socksOutbounds = outbounds.filter { $0["type"] as? String == "socks" }
+        if !socksOutbounds.isEmpty {
+            guard socksOutbounds.count == 1,
+                  let home = socksOutbounds.first,
+                  outbounds.filter({ $0["type"] as? String == "selector" }).count == 1,
+                  !outbounds.contains(where: {
+                      let tag = $0["tag"] as? String ?? ""
+                      return tag.hasPrefix("Tono-Home-") && tag != "Tono-Home-Residential"
+                  }),
+                  let homeTag = home["tag"] as? String, homeTag == "Tono-Home-Residential",
+                  let host = home["server"] as? String, publicIPv4(host) || publicHostname(host),
+                  home["version"] as? String == "5", home["detour"] as? String == "Tono-Exit",
+                  let username = home["username"] as? String, !username.isEmpty, username.utf8.count <= 4096,
+                  let password = home["password"] as? String, !password.isEmpty, password.utf8.count <= 4096,
+                  let port = home["server_port"] as? Int, (1...65535).contains(port),
+                  let portNumber = home["server_port"] as? NSNumber, CFGetTypeID(portNumber) != CFBooleanGetTypeID()
+            else { return false }
+            let expectedHome: [String: Any] = ["type": "socks", "tag": homeTag, "server": host,
+                "server_port": port, "version": "5", "username": username, "password": password,
+                "network": "tcp", "detour": "Tono-Exit"]
+            return NSDictionary(dictionary: home).isEqual(to: expectedHome)
         }
+        return outbounds.filter({ $0["type"] as? String == "selector" }).count == 2
+            && admitsHomeTunnelOutbounds(outbounds, requirePresent: true)
+    }
+
+    static func admitsHomeTunnelOutbounds(_ outbounds: [[String: Any]], requirePresent: Bool = false) -> Bool {
+        let tags = outbounds.compactMap { $0["tag"] as? String }
+        guard tags.count == outbounds.count, Set(tags).count == tags.count else { return false }
+        let hasHomeSelector = outbounds.contains {
+            $0["tag"] as? String == "Tono-Home-Residential" && $0["type"] as? String == "selector"
+        }
+        let homePrefixed = outbounds.filter {
+            let tag = $0["tag"] as? String ?? ""
+            return tag.hasPrefix("Tono-Home-") && tag != "Tono-Home-Residential"
+        }
+        if !hasHomeSelector && homePrefixed.isEmpty {
+            return !requirePresent
+        }
+        guard !outbounds.contains(where: { $0["type"] as? String == "socks" }) else { return false }
+        let homeSelectors = outbounds.filter { $0["tag"] as? String == "Tono-Home-Residential" }
+        guard homeSelectors.count == 1, let homeSel = homeSelectors.first,
+              Set(homeSel.keys) == ["type", "tag", "outbounds", "default", "interrupt_exist_connections"],
+              homeSel["type"] as? String == "selector",
+              homeSel["interrupt_exist_connections"] as? Bool == true,
+              let interruptNum = homeSel["interrupt_exist_connections"] as? NSNumber,
+              CFGetTypeID(interruptNum) == CFBooleanGetTypeID(),
+              let homeChoices = homeSel["outbounds"] as? [String],
+              !homeChoices.isEmpty,
+              Set(homeChoices).count == homeChoices.count,
+              homeChoices.count == homePrefixed.count,
+              let selectedHome = homeSel["default"] as? String,
+              homeChoices.contains(selectedHome)
+        else { return false }
+
+        guard let exitSel = outbounds.first(where: { $0["tag"] as? String == "Tono-Exit" }),
+              exitSel["type"] as? String == "selector",
+              let exitChoices = exitSel["outbounds"] as? [String], !exitChoices.isEmpty
+        else { return false }
+        guard exitChoices.allSatisfy({ !($0.hasPrefix("Tono-Home-")) }) else { return false }
+
+        let allowedKeys: Set<String> = ["type", "tag", "server", "server_port", "uuid", "network", "tls", "flow"]
+        for homeTag in homeChoices {
+            guard homeTag.hasPrefix("Tono-Home-"), homeTag != "Tono-Home-Residential",
+                  !exitChoices.contains(homeTag) else { return false }
+            let baseTag = String(homeTag.dropFirst("Tono-Home-".count))
+            guard !baseTag.isEmpty, !baseTag.hasSuffix(" · hy2"),
+                  exitChoices.contains(baseTag),
+                  let homeOut = outbounds.first(where: { $0["tag"] as? String == homeTag }),
+                  let baseOut = outbounds.first(where: { $0["tag"] as? String == baseTag }),
+                  Set(homeOut.keys).isSubset(of: allowedKeys),
+                  homeOut["detour"] == nil,
+                  homeOut["type"] as? String == "vless",
+                  homeOut["network"] as? String == "tcp",
+                  baseOut["type"] as? String == "vless",
+                  let hUuid = homeOut["uuid"] as? String, hUuid.count == 36, UUID(uuidString: hUuid) != nil,
+                  let uUuid = baseOut["uuid"] as? String, hUuid.lowercased() != uUuid.lowercased(),
+                  let srv = baseOut["server"] as? String, publicIPv4(srv),
+                  homeOut["server"] as? String == srv,
+                  let port = baseOut["server_port"] as? Int, (1...65535).contains(port),
+                  let portNum = baseOut["server_port"] as? NSNumber, CFGetTypeID(portNum) != CFBooleanGetTypeID(),
+                  homeOut["server_port"] as? Int == port,
+                  let hPortNum = homeOut["server_port"] as? NSNumber, CFGetTypeID(hPortNum) != CFBooleanGetTypeID(),
+                  let baseTls = baseOut["tls"] as? [String: Any],
+                  let homeTls = homeOut["tls"] as? [String: Any],
+                  NSDictionary(dictionary: homeTls).isEqual(to: baseTls),
+                  (homeOut["flow"] == nil && baseOut["flow"] == nil)
+                      || (baseOut["flow"] as? String != nil && homeOut["flow"] as? String == baseOut["flow"] as? String)
+            else { return false }
+        }
+        return Set(homePrefixed.compactMap { $0["tag"] as? String }) == Set(homeChoices)
     }
 
     /// Home lines are usually a provider gateway name (`isp.decodo.com`),

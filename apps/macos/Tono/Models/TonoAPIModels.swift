@@ -124,19 +124,53 @@ nonisolated struct TonoExitCatalogHomeSocks5: Codable, Sendable, Equatable {
     }
 }
 
+nonisolated struct TonoExitCatalogHomeTunnel: Codable, Sendable, Equatable {
+    let homeExitId: String
+    let clientUuid: String
+    let exitBaseNames: [String]
+
+    init(
+        homeExitId: String,
+        clientUuid: String,
+        exitBaseNames: [String]
+    ) {
+        self.homeExitId = homeExitId
+        self.clientUuid = clientUuid
+        self.exitBaseNames = exitBaseNames
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        homeExitId = try container.decode(String.self, forKey: .homeExitId)
+        clientUuid = try container.decode(String.self, forKey: .clientUuid)
+        exitBaseNames = try container.decode([String].self, forKey: .exitBaseNames)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case homeExitId, clientUuid, exitBaseNames
+    }
+}
+
 nonisolated struct TonoExitCatalogRouting: Codable, Sendable, Equatable {
     let homeProxy: String?
     let defaultProxy: String?
     let homeSocks5: TonoExitCatalogHomeSocks5?
+    let homeTunnel: TonoExitCatalogHomeTunnel?
+
+    var hasResidentialHome: Bool {
+        homeTunnel != nil || homeSocks5 != nil
+    }
 
     init(
         homeProxy: String? = nil,
         defaultProxy: String? = nil,
-        homeSocks5: TonoExitCatalogHomeSocks5? = nil
+        homeSocks5: TonoExitCatalogHomeSocks5? = nil,
+        homeTunnel: TonoExitCatalogHomeTunnel? = nil
     ) {
         self.homeProxy = homeProxy
         self.defaultProxy = defaultProxy
         self.homeSocks5 = homeSocks5
+        self.homeTunnel = homeTunnel
     }
 
     /// An invalid default selection hint may be ignored; an invalid declared
@@ -149,10 +183,14 @@ nonisolated struct TonoExitCatalogRouting: Codable, Sendable, Equatable {
             TonoExitCatalogHomeSocks5.self,
             forKey: .homeSocks5
         )
+        homeTunnel = try container.decodeIfPresent(
+            TonoExitCatalogHomeTunnel.self,
+            forKey: .homeTunnel
+        )
     }
 
     private enum CodingKeys: String, CodingKey {
-        case homeProxy, defaultProxy, homeSocks5
+        case homeProxy, defaultProxy, homeSocks5, homeTunnel
     }
 }
 nonisolated struct TonoExitCatalogResponse: Codable, Sendable, Equatable {
@@ -161,11 +199,33 @@ nonisolated struct TonoExitCatalogResponse: Codable, Sendable, Equatable {
     let sha256: String
     let updatedAt: Int?
     let routing: TonoExitCatalogRouting?
+    let routingDigestVersion: Int?
+    let routingSha256: String?
     /// A18/A17: permission to fall back on our own from a node's Reality
     /// block to its ` · hy2` block. Outside `sha256`/`routingSha256`, read on
     /// every 200. Missing or not a boolean means false; it never rejects the
     /// catalog.
     let hy2AutoSwitch: Bool
+
+    init(
+        revision: Int,
+        yaml: String,
+        sha256: String,
+        updatedAt: Int? = nil,
+        routing: TonoExitCatalogRouting? = nil,
+        routingDigestVersion: Int? = nil,
+        routingSha256: String? = nil,
+        hy2AutoSwitch: Bool = false
+    ) {
+        self.revision = revision
+        self.yaml = yaml
+        self.sha256 = sha256
+        self.updatedAt = updatedAt
+        self.routing = routing
+        self.routingDigestVersion = routingDigestVersion
+        self.routingSha256 = routingSha256
+        self.hy2AutoSwitch = hy2AutoSwitch
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -177,11 +237,19 @@ nonisolated struct TonoExitCatalogResponse: Codable, Sendable, Equatable {
             TonoExitCatalogRouting.self,
             forKey: .routing
         )
+        routingDigestVersion = try container.decodeIfPresent(
+            Int.self,
+            forKey: .routingDigestVersion
+        )
+        routingSha256 = try container.decodeIfPresent(
+            String.self,
+            forKey: .routingSha256
+        )
         hy2AutoSwitch = (try? container.decodeIfPresent(Bool.self, forKey: .hy2AutoSwitch)) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
-        case revision, yaml, sha256, updatedAt, routing, hy2AutoSwitch
+        case revision, yaml, sha256, updatedAt, routing, routingDigestVersion, routingSha256, hy2AutoSwitch
     }
 }
 nonisolated struct TonoTrafficPolicyResponse: Codable, Sendable, Equatable {

@@ -591,7 +591,7 @@ pub fn apply_selective_anti_leak_and_routing(runtime: &mut Value, has_home_hop: 
 pub fn build_hardened_selective_runtime(
     input: RuntimeInput<'_>,
 ) -> Result<Value, SingBoxError> {
-    let has_home = input.routing.home_socks5.is_some();
+    let has_home = input.routing.has_residential_home();
     let base: OwnedSingBoxRuntime = build_runtime(input)?;
     let mut value: Value =
         serde_json::from_str(base.runtime_json()).map_err(|_| SingBoxError::UnsupportedPolicy)?;

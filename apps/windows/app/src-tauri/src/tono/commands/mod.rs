@@ -350,7 +350,7 @@ pub(crate) fn status_of(inner: &TonoInner) -> TonoStatus {
         tcp_delay_ms: inner.selected_tcp_delay_ms(),
         tcp_delay_at_ms: inner.selected_tcp_delay_at_ms(),
         claude_home_active: if status.is_connected {
-            Some(inner.routing.as_ref().map_or(false, |r| r.home_socks5.is_some() || r.home_proxy.is_some()))
+            Some(inner.routing.as_ref().map_or(false, |r| r.has_residential_home() || r.home_proxy.is_some()))
         } else {
             None
         },

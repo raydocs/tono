@@ -16,6 +16,11 @@ actor ManagedCatalogProcessor {
         else {
             throw TonoAPIClient.APIError.invalidResponse
         }
+        _ = try AppState.verifiedCatalogRoutingToken(
+            routing: catalog.routing,
+            version: catalog.routingDigestVersion,
+            servedDigest: catalog.routingSha256
+        )
 
         var nodes = ConfigParser.parseSubscription(catalog.yaml)
         if nodes.isEmpty {

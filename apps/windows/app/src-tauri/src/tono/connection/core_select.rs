@@ -73,8 +73,16 @@ pub(super) async fn prepare_owned_core(
     let service_can_run = matches!(service_probe, ServiceSingBoxProbe::Supported { .. });
     let service_supports_ai_home = matches!(
         service_probe,
-        ServiceSingBoxProbe::Supported { ai_home: true }
+        ServiceSingBoxProbe::Supported { ai_home: true, .. }
     );
+    let service_supports_node_home = matches!(
+        service_probe,
+        ServiceSingBoxProbe::Supported {
+            node_home: true,
+            ..
+        }
+    );
+    let has_home_tunnel = routing.is_some_and(|routing| routing.home_tunnel.is_some());
     let home_proxy = routing.and_then(|routing| routing.home_proxy.as_deref());
     let home_socks5 = routing.and_then(|routing| routing.home_socks5.as_ref());
     if let Some((variant, interface)) = owned_graph {
@@ -97,6 +105,11 @@ pub(super) async fn prepare_owned_core(
         }
         if matches!(variant, tono_core::three_tier::Variant::AiHome) && !service_supports_ai_home {
             return Err(StageFailure::error(ai_home_service_refusal_message(
+                &service_probe,
+            )));
+        }
+        if has_home_tunnel && !service_supports_node_home {
+            return Err(StageFailure::error(node_home_service_refusal_message(
                 &service_probe,
             )));
         }
@@ -131,17 +144,32 @@ pub(super) async fn prepare_owned_core(
         });
     }
     match resolve(preferred, proof, protection_armed, service_can_run) {
-        CoreSelection::Run(CoreChoice::SingBox) => compile_sing_box(
-            nodes,
-            selected,
-            routing,
-            secret,
-            ports,
-            None,
-            next_fake_ip_slot(state),
-            binary,
-        ),
+        CoreSelection::Run(CoreChoice::SingBox) => {
+            if has_home_tunnel && !service_supports_node_home {
+                return Err(StageFailure::error(node_home_service_refusal_message(
+                    &service_probe,
+                )));
+            }
+            compile_sing_box(
+                nodes,
+                selected,
+                routing,
+                secret,
+                ports,
+                None,
+                next_fake_ip_slot(state),
+                binary,
+            )
+        }
         CoreSelection::Run(CoreChoice::Mihomo { automatic_fallback }) => {
+            if has_home_tunnel {
+                let detail = if automatic_fallback {
+                    "sing-box image is missing or unauthenticated and node-side residential routing forbids mihomo fallback"
+                } else {
+                    "node-side residential routing requires sing-box; mihomo is unsupported"
+                };
+                return Err(StageFailure::error(detail));
+            }
             if automatic_fallback {
                 logging!(
                     warn,
@@ -310,9 +338,16 @@ fn sing_box_binary(mihomo: &Path) -> PathBuf {
 /// What the version probe proved about running sing-box. Only an answered,
 /// parsed protocol below the sing-box revision is an old Service; a failed or
 /// unparsed probe proves nothing and must not send the user to reinstall.
+pub(crate) fn prefers_sing_box(installation_id: &str) -> bool {
+    !matches!(
+        preferred_core(&preference_path(), installation_id),
+        tono_core::sing_box::PreferredCore::Mihomo
+    )
+}
+
 #[derive(Debug)]
 enum ServiceSingBoxProbe {
-    Supported { ai_home: bool },
+    Supported { ai_home: bool, node_home: bool },
     TooOld,
     Unconfirmed(String),
 }
@@ -322,6 +357,7 @@ async fn probe_service_sing_box() -> ServiceSingBoxProbe {
         Ok(response) if response.code == 0 => match response.data.as_ref() {
             Some(info) if info.supports_sing_box_core() => ServiceSingBoxProbe::Supported {
                 ai_home: info.supports_ai_home(),
+                node_home: info.supports_node_home(),
             },
             Some(_) => ServiceSingBoxProbe::TooOld,
             None => ServiceSingBoxProbe::Unconfirmed("version probe returned no protocol".into()),
@@ -359,11 +395,23 @@ fn ai_home_service_refusal_message(probe: &ServiceSingBoxProbe) -> String {
     }
 }
 
+fn node_home_service_refusal_message(probe: &ServiceSingBoxProbe) -> String {
+    match probe {
+        ServiceSingBoxProbe::Unconfirmed(detail) => format!(
+            "could not confirm that the Tono Service supports node-side residential routing ({detail}); try connecting again"
+        ),
+        ServiceSingBoxProbe::Supported { .. } | ServiceSingBoxProbe::TooOld => {
+            "this Tono Service cannot run node-side residential routing; install the current service before connecting"
+                .to_string()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         ServiceSingBoxProbe, advance_fake_ip_slot, ai_home_service_refusal_message,
-        service_refusal_message,
+        node_home_service_refusal_message, service_refusal_message,
     };
 
     #[test]
@@ -383,8 +431,18 @@ mod tests {
             .contains("try connecting again")
         );
         assert!(
-            ai_home_service_refusal_message(&ServiceSingBoxProbe::Supported { ai_home: false })
-                .contains("cannot run AI Home")
+            ai_home_service_refusal_message(&ServiceSingBoxProbe::Supported {
+                ai_home: false,
+                node_home: true,
+            })
+            .contains("cannot run AI Home")
+        );
+        assert!(
+            node_home_service_refusal_message(&ServiceSingBoxProbe::Supported {
+                ai_home: true,
+                node_home: false,
+            })
+            .contains("cannot run node-side residential routing")
         );
     }
 

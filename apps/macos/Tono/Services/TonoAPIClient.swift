@@ -268,6 +268,7 @@ actor TonoAPIClient {
     /// customer timeline. The account session opens it (`admit`) only while a
     /// verified account is ready and the timeline switch is on.
     nonisolated let controlPlanePathTimeline: ControlPlanePathTimeline
+    private let nodeHomeAcceptProvider: @Sendable () -> Bool
 
     init(
         baseURL: URL = TonoAPIClient.configuredBaseURL(),
@@ -279,13 +280,17 @@ actor TonoAPIClient {
         systemHandshake: (@Sendable () async -> Bool)? = nil,
         controlPlanePathTimeline: ControlPlanePathTimeline = ControlPlanePathTimeline(),
         relayOnly: (@Sendable () -> Bool)? = nil,
-        systemHeadBudget: TimeInterval = ControlPlanePath.systemHeadBudget
+        systemHeadBudget: TimeInterval = ControlPlanePath.systemHeadBudget,
+        nodeHomeAcceptProvider: (@Sendable () -> Bool)? = nil
     ) {
         self.baseURL = baseURL
         self.systemHeadBudget = systemHeadBudget
         self.keychain = keychain
         self.offlineGate = offlineGate
         self.controlPlanePathTimeline = controlPlanePathTimeline
+        self.nodeHomeAcceptProvider = nodeHomeAcceptProvider ?? {
+            HelperProtocolVersion.supportsNodeHome(HelperManager.currentVersion())
+        }
         let urlSession = session ?? URLSession(
             configuration: Self.controlPlaneSessionConfiguration(),
             delegate: TonoNoRedirectDelegate(),
@@ -433,11 +438,12 @@ actor TonoAPIClient {
     func me() async throws -> TonoMeResponse { try await authorizedRequest("me", method: "GET") }
     func devices() async throws -> TonoDevicesResponse { try await authorizedRequest("devices", method: "GET") }
     func exitCatalog() async throws -> TonoExitCatalogResponse {
-        try await authorizedRequest(
+        let accept = nodeHomeAcceptProvider() ? "hy2, node-home" : "hy2"
+        return try await authorizedRequest(
             "exit-catalog",
             method: "GET",
             bodyData: nil,
-            additionalHeaders: ["X-Tono-Accept": "hy2"]
+            additionalHeaders: ["X-Tono-Accept": accept]
         )
     }
     func trafficPolicy() async throws -> TonoTrafficPolicyResponse {

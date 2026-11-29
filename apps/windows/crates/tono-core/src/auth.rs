@@ -1106,7 +1106,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
 
     pub async fn auth_methods(&self) -> Result<AuthMethodsResponse, ApiError> {
         let body = self
-            .call(HttpMethod::Get, endpoints::AUTH_METHODS, None, None, SessionUse::None)
+            .call(HttpMethod::Get, endpoints::AUTH_METHODS, None, &[], None, SessionUse::None)
             .await?;
         decode_json(&body)
     }
@@ -1129,7 +1129,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         };
         let body = serde_json::to_string(&request).map_err(|_| ApiError::InvalidResponse)?;
         let response = self
-            .call(HttpMethod::Post, endpoints::EMAIL_START, Some(body), None, SessionUse::None)
+            .call(HttpMethod::Post, endpoints::EMAIL_START, Some(body), &[], None, SessionUse::None)
             .await?;
         decode_json(&response)
     }
@@ -1146,7 +1146,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         };
         let body = serde_json::to_string(&request).map_err(|_| ApiError::InvalidResponse)?;
         let response = self
-            .call(HttpMethod::Post, endpoints::EMAIL_VERIFY, Some(body), None, SessionUse::None)
+            .call(HttpMethod::Post, endpoints::EMAIL_VERIFY, Some(body), &[], None, SessionUse::None)
             .await?;
         decode_auth_response(&response)
     }
@@ -1165,9 +1165,20 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         decode_json(&body)
     }
 
+    /// Download the signed exit catalog YAML (`GET /api/v1/exit-catalog`).
     pub async fn exit_catalog(&self) -> Result<ExitCatalogResponse, ApiError> {
+        self.exit_catalog_with_capabilities(false).await
+    }
+
+    /// Download the signed exit catalog YAML, advertising `node-home` only when
+    /// both app binary and installed privileged Service support it (RFC §3.3).
+    pub async fn exit_catalog_with_capabilities(
+        &self,
+        accept_node_home: bool,
+    ) -> Result<ExitCatalogResponse, ApiError> {
+        let headers = catalog_accept_headers_with_node_home(accept_node_home);
         let body = self
-            .authorized(HttpMethod::Get, endpoints::EXIT_CATALOG, None)
+            .authorized_with_headers(HttpMethod::Get, endpoints::EXIT_CATALOG, None, headers)
             .await?;
         decode_json(&body)
     }
@@ -1210,7 +1221,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         let body = serde_json::to_string(&DiagnosticsReportRequest { report })
             .map_err(|_| ApiError::InvalidResponse)?;
         let response = self
-            .authorized_for_identity(HttpMethod::Post, endpoints::DIAGNOSTICS_REPORTS, Some(body), identity)
+            .authorized_for_identity(HttpMethod::Post, endpoints::DIAGNOSTICS_REPORTS, Some(body), Vec::new(), identity)
             .await?;
         let receipt: DiagnosticsReceipt = decode_json(&response)?;
         // A receipt with no code is useless to the user: they would be told
@@ -1249,7 +1260,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         let body = serde_json::to_string(&TelemetryWindowRequest { window })
             .map_err(|_| ApiError::InvalidResponse)?;
         let response = self
-            .authorized_for_identity(HttpMethod::Post, endpoints::TELEMETRY_WINDOWS, Some(body), identity)
+            .authorized_for_identity(HttpMethod::Post, endpoints::TELEMETRY_WINDOWS, Some(body), Vec::new(), identity)
             .await?;
         let receipt: TelemetryWindowReceipt = decode_json(&response)?;
         if receipt.id.trim().is_empty() {
@@ -1268,7 +1279,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
             return Err(ApiError::InvalidInput("telemetry path".to_string()));
         }
         let response = self
-            .authorized_for_identity(HttpMethod::Post, path, Some(body.to_string()), identity)
+            .authorized_for_identity(HttpMethod::Post, path, Some(body.to_string()), Vec::new(), identity)
             .await?;
         saved_telemetry_body_present(&response)?;
         Ok(())
@@ -1290,7 +1301,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         let prepared = report.for_wire()?;
         let body = serde_json::to_string(&prepared).map_err(|_| ApiError::InvalidResponse)?;
         let response = self
-            .authorized_for_identity(HttpMethod::Post, endpoints::TELEMETRY_FAILURES, Some(body), identity)
+            .authorized_for_identity(HttpMethod::Post, endpoints::TELEMETRY_FAILURES, Some(body), Vec::new(), identity)
             .await?;
         decode_json(&response)
     }
@@ -1423,7 +1434,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         // fail here without network I/O. This also preserves the normal pre-expiry renewal.
         self.current_access_token(identity).await?;
         let (token, epoch, body) = self.logout_request(identity).await?;
-        match self.call(HttpMethod::Post, endpoints::LOGOUT, Some(body), Some(&token), SessionUse::Bearer(identity)).await {
+        match self.call(HttpMethod::Post, endpoints::LOGOUT, Some(body), &[], Some(&token), SessionUse::Bearer(identity)).await {
             Err(ApiError::Unauthorized) => {
                 let mut state = self.state.lock().await;
                 if state.identity_epoch != identity {
@@ -1438,7 +1449,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
                 // Rotation can replace the refresh token: capture bearer/body together again,
                 // but only for the original logout identity. No transport retry on this replay.
                 let (token, _, body) = self.logout_request(identity).await?;
-                self.send(HttpMethod::Post, endpoints::LOGOUT, Some(body), Some(&token), SessionUse::Decisive(identity)).await?;
+                self.send(HttpMethod::Post, endpoints::LOGOUT, Some(body), &[], Some(&token), SessionUse::Decisive(identity)).await?;
                 Ok(())
             }
             result => result.map(|_| ()),
@@ -1465,16 +1476,41 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         path: &str,
         body: Option<String>,
     ) -> Result<Vec<u8>, ApiError> {
+        self.authorized_with_headers(method, path, body, Vec::new()).await
+    }
+
+    async fn authorized_with_headers(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<String>,
+        headers: Vec<(String, String)>,
+    ) -> Result<Vec<u8>, ApiError> {
         let identity = self.diagnostics_log_identity().await;
-        self.authorized_for_identity(method, path, body, identity).await
+        self.authorized_for_identity(method, path, body, headers, identity)
+            .await
     }
 
     async fn authorized_for_identity(
-        &self, method: HttpMethod, path: &str, body: Option<String>, identity: u64,
+        &self,
+        method: HttpMethod,
+        path: &str,
+        body: Option<String>,
+        headers: Vec<(String, String)>,
+        identity: u64,
     ) -> Result<Vec<u8>, ApiError> {
         let (token, epoch) = self.current_access_token(identity).await?;
         self.ensure_log_identity(identity).await?;
-        let response = self.call(method, path, body.clone(), Some(&token), SessionUse::Bearer(identity)).await;
+        let response = self
+            .call(
+                method,
+                path,
+                body.clone(),
+                &headers,
+                Some(&token),
+                SessionUse::Bearer(identity),
+            )
+            .await;
         self.ensure_log_identity(identity).await?;
         match response {
             Err(ApiError::Unauthorized) => {
@@ -1492,7 +1528,16 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
                 self.ensure_log_identity(identity).await?;
                 // No transport retry on the replay: the refresh just proved
                 // connectivity, and the budget is one retry per logical request.
-                let response = self.send(method, path, body, Some(&renewed), SessionUse::Decisive(identity)).await;
+                let response = self
+                    .send(
+                        method,
+                        path,
+                        body,
+                        &headers,
+                        Some(&renewed),
+                        SessionUse::Decisive(identity),
+                    )
+                    .await;
                 self.ensure_log_identity(identity).await?;
                 response
             }
@@ -1575,7 +1620,7 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         })
         .map_err(|_| ApiError::InvalidResponse)?;
         let response = self
-            .call(HttpMethod::Post, endpoints::REFRESH, Some(body), None, SessionUse::Decisive(identity))
+            .call(HttpMethod::Post, endpoints::REFRESH, Some(body), &[], None, SessionUse::Decisive(identity))
             .await?;
         let tokens: TokenResponse = decode_json(&response)?;
         // Commit critical section: adopt()/logout() may have installed a new
@@ -1617,15 +1662,21 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         method: HttpMethod,
         path: &str,
         body: Option<String>,
+        extra_headers: &[(String, String)],
         bearer: Option<&str>,
         session: SessionUse,
     ) -> Result<Vec<u8>, ApiError> {
-        let first = self.send(method, path, body.clone(), bearer, session).await;
+        let first = self
+            .send(method, path, body.clone(), extra_headers, bearer, session)
+            .await;
         match first {
             Err(err) if matches!(err, ApiError::Transport { kind, .. } if should_retry_transport(method, kind)) =>
             {
                 tokio::time::sleep(TRANSPORT_RETRY_DELAY).await;
-                match self.send(method, path, body, bearer, session).await {
+                match self
+                    .send(method, path, body, extra_headers, bearer, session)
+                    .await
+                {
                     Ok(response) => Ok(response),
                     // Propagate the original error: it is the more useful
                     // signal than a second, possibly different, failure.
@@ -1645,16 +1696,22 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
         method: HttpMethod,
         path: &str,
         body: Option<String>,
+        extra_headers: &[(String, String)],
         bearer: Option<&str>,
         session: SessionUse,
     ) -> Result<Vec<u8>, ApiError> {
+        let headers = if extra_headers.is_empty() {
+            catalog_accept_headers(path)
+        } else {
+            extra_headers.to_vec()
+        };
         let request = ApiRequest {
             method,
             url: format!("{}/{API_PREFIX}{path}", self.base_url),
             bearer: bearer.map(str::to_string),
             json_body: body,
             binary_body: None,
-            headers: catalog_accept_headers(path),
+            headers,
         };
         self.exchange(request, session).await
     }
@@ -1699,10 +1756,21 @@ impl<T: HttpTransport, S: CredentialStore> ApiClient<T, S> {
     }
 }
 
+fn catalog_accept_headers_with_node_home(accept_node_home: bool) -> Vec<(String, String)> {
+    vec![(
+        "X-Tono-Accept".to_string(),
+        if accept_node_home {
+            "hy2, node-home".to_string()
+        } else {
+            "hy2".to_string()
+        },
+    )]
+}
+
 fn catalog_accept_headers(path: &str) -> Vec<(String, String)> {
     let trimmed = path.trim_start_matches('/');
     if trimmed == endpoints::EXIT_CATALOG {
-        vec![("X-Tono-Accept".to_string(), "hy2".to_string())]
+        catalog_accept_headers_with_node_home(false)
     } else {
         Vec::new()
     }
@@ -2825,7 +2893,7 @@ mod tests {
         // That alone does not prove an accepted successor to this replay's token exists.
         client.state.lock().await.access_token = None;
         let response = client.send(
-            HttpMethod::Get, endpoints::ME, None, Some("current"), SessionUse::Decisive(identity),
+            HttpMethod::Get, endpoints::ME, None, &[], Some("current"), SessionUse::Decisive(identity),
         ).await;
         assert_eq!(response.unwrap_err(), ApiError::Unauthorized);
         assert!(verdicts.0.lock().unwrap().iter().any(|(_, verdict)| {
@@ -3600,6 +3668,32 @@ mod tests {
             .expect("catalog GET");
         assert!(catalog_request.headers.iter().any(|(name, value)| {
             name == "X-Tono-Accept" && value == "hy2"
+        }));
+    }
+
+    #[tokio::test]
+    async fn exit_catalog_advertises_node_home_only_when_capable() {
+        let (client, _mock, store) = test_client(|_| {
+            json(
+                200,
+                r#"{"revision":4,"yaml":"proxies: []","sha256":"x","routingDigestVersion":2,"routingSha256":"za3ddOVLQnwodcZEMSzcxcHOoIPBS8VYhcbTs7OaVK8","routing":{"homeTunnel":{"homeExitId":"he-1","clientUuid":"11111111-2222-4333-8444-555555555555","exitBaseNames":["Los Angeles · Mesa"]}}}"#,
+            )
+        });
+        store.set_refresh_token("r0").unwrap();
+        client.adopt(&auth_response("a", None)).await.unwrap();
+        let catalog = client.exit_catalog_with_capabilities(true).await.unwrap();
+        assert_eq!(catalog.routing_digest_version, Some(2));
+        assert_eq!(
+            catalog.routing.as_ref().and_then(|r| r.home_tunnel.as_ref()).map(|t| t.home_exit_id.as_str()),
+            Some("he-1")
+        );
+        let catalog_request = _mock
+            .requests()
+            .into_iter()
+            .find(|request| request.url.ends_with("exit-catalog"))
+            .expect("catalog GET");
+        assert!(catalog_request.headers.iter().any(|(name, value)| {
+            name == "X-Tono-Accept" && value == "hy2, node-home"
         }));
     }
 
