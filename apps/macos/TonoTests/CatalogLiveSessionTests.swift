@@ -51,4 +51,21 @@ final class CatalogLiveSessionTests: XCTestCase {
             )
         )
     }
+
+    func testChangingClientFingerprintReloadsTheLiveSession() {
+        var before = Fixture.realityNode(name: "Los Angeles · Mesa")
+        before.clientFingerprint = "chrome"
+        var after = before
+        after.clientFingerprint = "firefox"
+        XCTAssertFalse(before.liveSessionIdentity(matches: after))
+        XCTAssertTrue(
+            CatalogLiveSession.shouldReload(
+                previousSelected: before,
+                nextSelected: after,
+                previousHome: nil,
+                nextHome: nil,
+                routingChanged: false
+            )
+        )
+    }
 }

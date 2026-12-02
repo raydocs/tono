@@ -101,7 +101,7 @@ nonisolated extension ConfigPipeline {
             throw SingBoxError.unsupportedPolicy
         }
         // Presence matters, including null, an invalid value or an empty name.
-        guard routing["homeProxy"] == nil, routing["homeSocks5"] == nil else {
+        guard routing["homeProxy"] == nil, routing["homeSocks5"] == nil, routing["homeTunnel"] == nil else {
             throw SingBoxError.unsupportedHomeRoute
         }
         guard Set(routing.keys).isSubset(of: ["defaultProxy"]) else {

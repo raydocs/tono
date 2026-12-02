@@ -17,6 +17,9 @@ use tono_logging::{Type, logging};
 use crate::tono::state::{TonoInner, TonoState};
 
 pub fn residential_id(routing: Option<&tono_core::CatalogRouting>) -> String {
+    if let Some(tunnel) = routing.and_then(|routing| routing.home_tunnel.as_ref()) {
+        return format!("tunnel:{}", tunnel.home_exit_id);
+    }
     if let Some(socks) = routing.and_then(|routing| routing.home_socks5.as_ref()) {
         return format!("socks5:{}:{}", socks.host, socks.port);
     }
@@ -456,5 +459,27 @@ mod tests {
         let mut inner = state.lock().await;
         inner.fsm = tono_core::connection::ConnectionFsm::new();
         assert_eq!(dial_name(&inner), reality.name, "the next connect dials the Reality block");
+    }
+
+    #[test]
+    fn residential_id_handles_home_tunnel_without_leaking_client_uuid() {
+        let routing = tono_core::CatalogRouting {
+            home_proxy: Some("legacy-home".into()),
+            home_socks5: Some(tono_core::CatalogHomeSocks5 {
+                host: "home.example.com".into(),
+                port: 1080,
+                username: "user".into(),
+                password: "secret".into(),
+            }),
+            home_tunnel: Some(tono_core::CatalogHomeTunnel {
+                home_exit_id: "exit-mesa-01".into(),
+                client_uuid: "11111111-2222-4333-8444-555555555555".into(),
+                exit_base_names: vec!["Los Angeles · Mesa".into()],
+            }),
+            ..Default::default()
+        };
+        let id = super::residential_id(Some(&routing));
+        assert_eq!(id, "tunnel:exit-mesa-01");
+        assert!(!id.contains("11111111-2222-4333-8444-555555555555"));
     }
 }

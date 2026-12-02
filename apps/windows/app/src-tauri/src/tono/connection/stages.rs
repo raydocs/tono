@@ -129,8 +129,13 @@ pub(super) async fn run_stages(
     // to the very node the Claude split-routing rules point at. A homeSocks5
     // upstream is dialed through the tunnel (dialer-proxy), so it never
     // joins this permit set.
-    let home_socks5 = routing.and_then(|routing| routing.home_socks5.as_ref());
-    let home_node = if home_socks5.is_some() {
+    let home_tunnel = routing.and_then(|routing| routing.home_tunnel.as_ref());
+    let home_socks5 = if home_tunnel.is_some() {
+        None
+    } else {
+        routing.and_then(|routing| routing.home_socks5.as_ref())
+    };
+    let home_node = if home_tunnel.is_some() || home_socks5.is_some() {
         None
     } else {
         routing
@@ -294,6 +299,10 @@ pub(super) async fn run_stages(
     {
         let mut inner = state.lock().await;
         inner.sing_box_core = prepared.sing_box;
+        inner.live_tun_excluded_ips = proxy_endpoints
+            .iter()
+            .map(|endpoint| endpoint.ip.clone())
+            .collect();
     }
     let bundle = RuntimeBundle {
         yaml: prepared.document,
@@ -498,7 +507,7 @@ pub(super) async fn run_stages(
         transport: node.catalog_transport(),
     });
     spawn_network_monitor(state, app).await;
-    if deferred_catalog_rebuild && !session_mode.is_three_tier() {
+    if deferred_catalog_rebuild {
         super::switch::spawn_deferred_catalog_rebuild(state, app, generation);
         return Ok(());
     }
@@ -508,7 +517,7 @@ pub(super) async fn run_stages(
     if session_mode.uses_owned_graph() {
         return Ok(());
     }
-    let residential_target = if home_socks5.is_some() {
+    let residential_target = if home_tunnel.is_some() || home_socks5.is_some() {
         Some(config::HOME_SOCKS5_OUTBOUND_NAME.to_owned())
     } else {
         home_node.map(|home| home.name.clone())
@@ -539,6 +548,7 @@ pub(super) async fn run_stages(
         nodes.to_vec(),
         home_node.cloned(),
         home_socks5.cloned(),
+        home_tunnel.cloned(),
         secret,
         controller_port,
         mixed_port,

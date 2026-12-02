@@ -12,6 +12,12 @@ extension AppState {
         // and must not be reported as one.
         guard let owner = ManagedExitCatalogOwnership.currentAccount else { return }
         do {
+            let routingToken = try Self.verifiedCatalogRoutingToken(
+                routing: response.routing,
+                version: response.routingDigestVersion,
+                servedDigest: response.routingSha256
+            )
+            _ = routingToken
             try await installManagedExitCatalog(
                 ManagedExitCatalogCache(
                     revision: response.revision,
@@ -19,6 +25,8 @@ extension AppState {
                     sha256: response.sha256,
                     updatedAt: response.updatedAt,
                     routing: response.routing,
+                    routingDigestVersion: response.routingDigestVersion,
+                    routingSha256: response.routingSha256,
                     owner: owner
                 ),
                 persistCache: true,
@@ -45,7 +53,11 @@ extension AppState {
         guard ManagedExitCatalogOwnership.accepts(catalog.owner) else {
             throw TonoAPIClient.APIError.invalidResponse
         }
-        let routingToken = Self.catalogRoutingToken(routing: catalog.routing)
+        let routingToken = try Self.verifiedCatalogRoutingToken(
+            routing: catalog.routing,
+            version: catalog.routingDigestVersion,
+            servedDigest: catalog.routingSha256
+        )
         if catalog.revision < managedCatalogRevision {
             // Never accept a control-plane rollback over a newer cached catalog.
             return
@@ -119,6 +131,7 @@ extension AppState {
         let previousSelection = currentProxySelectionTarget()
         let previousRoutingToken = managedCatalogRoutingToken
         let previousHomeName = managedCatalogRouting?.homeProxy
+        let previousHomeTunnel = managedCatalogRouting?.homeTunnel
         let previousCloudNodes = proxyRegions
             .filter { $0.id != "custom" }
             .flatMap(\.nodes)
@@ -258,44 +271,125 @@ extension AppState {
         // A removed exit already settled above: a hot switch owns the reload,
         // and reloadCoreConfig's failure path would bootstrap-disconnect the
         // session we just kept.
-        if isConnected, !(selectedCloudNodeWasRemoved && liveSessionTornDown) {
-            let previousSelected = previousCloudNodes.first {
-                proxyTarget($0.name, matches: previousSelection ?? "")
+        if (isConnected || isConnecting), !(selectedCloudNodeWasRemoved && liveSessionTornDown) {
+            let previousState: (
+                selectedName: String?,
+                selected: ProxyNode?,
+                home: ProxyNode?,
+                homeTunnel: TonoExitCatalogHomeTunnel?,
+                homeExits: [ProxyNode],
+                routingToken: String?
+            ) = if !isConnected, let baseline = connectingCatalogBaseline {
+                (
+                    baseline.selectedNodeName,
+                    baseline.selectedNode,
+                    baseline.homeNode,
+                    baseline.homeTunnel,
+                    baseline.homeTunnelExits,
+                    baseline.routingToken
+                )
+            } else {
+                (
+                    previousSelection,
+                    previousCloudNodes.first { proxyTarget($0.name, matches: previousSelection ?? "") },
+                    resolvedHomeNode(
+                        selectedNodeName: previousSelection ?? "",
+                        homeTunnel: previousHomeTunnel,
+                        homeProxy: previousHomeName,
+                        in: previousCloudNodes
+                    ),
+                    previousHomeTunnel,
+                    Self.homeTunnelExits(for: previousHomeTunnel, in: previousCloudNodes),
+                    previousRoutingToken
+                )
             }
             let nextSelected = nodes.first {
-                proxyTarget($0.name, matches: previousSelection ?? "")
+                proxyTarget($0.name, matches: previousState.selectedName ?? "")
             }
-            let previousHome = previousHomeName.flatMap { homeName in
-                previousCloudNodes.first { proxyTarget($0.name, matches: homeName) }
-            }
-            let nextHome = (validatedRouting?.homeProxy).flatMap { homeName in
-                nodes.first { proxyTarget($0.name, matches: homeName) }
-            }
-            let routingChanged = previousRoutingToken != routingToken
-            if CatalogLiveSession.shouldReload(
-                previousSelected: previousSelected,
+            let nextHome = resolvedHomeNode(
+                selectedNodeName: previousState.selectedName ?? "",
+                homeTunnel: validatedRouting?.homeTunnel,
+                homeProxy: validatedRouting?.homeProxy,
+                in: nodes
+            )
+            let homeTunnelEndpointsChanged = Self.homeTunnelEndpointsChanged(
+                previousTunnel: previousState.homeTunnel,
+                previousExits: previousState.homeExits,
+                nextTunnel: validatedRouting?.homeTunnel,
+                nextNodes: nodes
+            )
+            let routingChanged = previousState.routingToken != routingToken || homeTunnelEndpointsChanged
+            let shouldReload = CatalogLiveSession.shouldReload(
+                previousSelected: previousState.selected,
                 nextSelected: nextSelected,
-                previousHome: previousHome,
+                previousHome: previousState.home,
                 nextHome: nextHome,
                 routingChanged: routingChanged,
-                switchTargetChanged: switchTargetChanged
-            ) {
-                if switchTargetChanged {
-                    LocalTrafficAudit.shared.recordEvent(
-                        "managed_catalog_switch_target_changed",
-                        details: ["revision": String(catalog.revision)]
-                    )
+                switchTargetChanged: isConnected ? switchTargetChanged : false
+            )
+            if shouldReload {
+                if isConnected {
+                    if switchTargetChanged {
+                        LocalTrafficAudit.shared.recordEvent(
+                            "managed_catalog_switch_target_changed",
+                            details: ["revision": String(catalog.revision)]
+                        )
+                    }
+                    applyManagedCatalogToRuntime()
+                } else {
+                    managedCatalogReloadPending = true
                 }
-                applyManagedCatalogToRuntime()
             } else {
+                if !isConnected, connectingCatalogBaseline != nil {
+                    managedCatalogReloadPending = false
+                }
                 LocalTrafficAudit.shared.recordEvent(
                     "managed_catalog_apply_skipped_selected_unchanged",
                     details: ["revision": String(catalog.revision)]
                 )
             }
-        } else if isConnecting {
-            managedCatalogReloadPending = true
         }
+    }
+
+    func resolvedHomeNode(
+        selectedNodeName: String,
+        homeTunnel: TonoExitCatalogHomeTunnel?,
+        homeProxy: String?,
+        in nodes: [ProxyNode]
+    ) -> ProxyNode? {
+        if let homeTunnel {
+            return ConfigPipeline.selectedHomeTunnelExit(
+                selectedNodeName: selectedNodeName,
+                tunnel: homeTunnel,
+                nodes: nodes
+            )
+        }
+        return homeProxy.flatMap { homeName in
+            nodes.first { proxyTarget($0.name, matches: homeName) }
+        }
+    }
+
+    static func homeTunnelExits(
+        for tunnel: TonoExitCatalogHomeTunnel?,
+        in nodes: [ProxyNode]
+    ) -> [ProxyNode] {
+        guard let tunnel else { return [] }
+        return tunnel.exitBaseNames.compactMap { base in
+            nodes.first { $0.type == .vless && $0.catalogWireName.utf8.elementsEqual(base.utf8) }
+        }
+    }
+
+    private static func homeTunnelEndpointsChanged(
+        previousTunnel: TonoExitCatalogHomeTunnel?,
+        previousExits: [ProxyNode],
+        nextTunnel: TonoExitCatalogHomeTunnel?,
+        nextNodes: [ProxyNode]
+    ) -> Bool {
+        guard previousTunnel != nil || nextTunnel != nil else { return false }
+        guard previousTunnel != nil, let nextTunnel else { return true }
+        let nextExits = homeTunnelExits(for: nextTunnel, in: nextNodes)
+        guard previousExits.count == nextExits.count else { return true }
+        return zip(previousExits, nextExits).contains { !$0.0.liveSessionIdentity(matches: $0.1) }
     }
 
     /// Freshness of the sibling routing document — the home proxy, the default
@@ -312,8 +406,12 @@ extension AppState {
     /// retired credentials. The credential is hashed, never stored or logged in
     /// the clear.
     static func catalogRoutingToken(
-        routing: TonoExitCatalogRouting?
+        routing: TonoExitCatalogRouting?,
+        version: Int? = nil
     ) -> String {
+        if version == 2 {
+            return (try? catalogRoutingDigestV2(routing: routing)) ?? ""
+        }
         var homeSocks5 = ""
         if let socks5 = routing?.homeSocks5 {
             homeSocks5 = [
@@ -334,6 +432,113 @@ extension AppState {
             .replacingOccurrences(of: "=", with: "")
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
+    }
+
+    static func catalogRoutingV2Preimage(
+        routing: TonoExitCatalogRouting?
+    ) throws -> String {
+        func checkField(_ value: String, forbidComma: Bool = false) throws {
+            if value.unicodeScalars.contains(where: {
+                $0.value == 0x0A || $0.value == 0x1F || (forbidComma && $0.value == 0x2C)
+            }) {
+                throw TonoAPIClient.APIError.invalidResponse
+            }
+        }
+        let homeProxy = routing?.homeProxy ?? ""
+        let defaultProxy = routing?.defaultProxy ?? ""
+        try checkField(homeProxy)
+        try checkField(defaultProxy)
+
+        let s5Host: String
+        let s5Port: String
+        let s5User: String
+        let s5Pass: String
+        if let s5 = routing?.homeSocks5 {
+            guard (1...65_535).contains(s5.port) else {
+                throw TonoAPIClient.APIError.invalidResponse
+            }
+            try checkField(s5.host)
+            try checkField(s5.username)
+            try checkField(s5.password)
+            s5Host = s5.host
+            s5Port = String(s5.port)
+            s5User = s5.username
+            s5Pass = s5.password
+        } else {
+            s5Host = ""
+            s5Port = ""
+            s5User = ""
+            s5Pass = ""
+        }
+
+        let homeTunnelField: String
+        if let ht = routing?.homeTunnel {
+            try checkField(ht.homeExitId)
+            try checkField(ht.clientUuid)
+            var uniqueBases: [String] = []
+            var seen: Set<[UInt8]> = []
+            for base in ht.exitBaseNames where seen.insert(Array(base.utf8)).inserted {
+                try checkField(base, forbidComma: true)
+                uniqueBases.append(base)
+            }
+            uniqueBases.sort { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+            homeTunnelField = [
+                ht.homeExitId,
+                ht.clientUuid,
+                uniqueBases.joined(separator: ","),
+            ].joined(separator: "\u{001F}")
+        } else {
+            homeTunnelField = ""
+        }
+
+        return [
+            "v2",
+            homeProxy,
+            defaultProxy,
+            s5Host,
+            s5Port,
+            s5User,
+            s5Pass,
+            homeTunnelField,
+        ].joined(separator: "\n")
+    }
+
+    static func catalogRoutingDigestV2(
+        routing: TonoExitCatalogRouting?
+    ) throws -> String {
+        let preimage = try catalogRoutingV2Preimage(routing: routing)
+        let digest = Data(SHA256.hash(data: Data(preimage.utf8)))
+            .base64EncodedString()
+        return digest
+            .replacingOccurrences(of: "=", with: "")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+    }
+
+    static func verifiedCatalogRoutingToken(
+        routing: TonoExitCatalogRouting?,
+        version: Int?,
+        servedDigest: String?
+    ) throws -> String {
+        let computed: String
+        switch version {
+        case nil, 1:
+            guard routing?.homeTunnel == nil else {
+                throw TonoAPIClient.APIError.invalidResponse
+            }
+            computed = catalogRoutingToken(routing: routing, version: 1)
+        case 2:
+            guard let servedDigest, !servedDigest.isEmpty else {
+                throw TonoAPIClient.APIError.invalidResponse
+            }
+            computed = try catalogRoutingDigestV2(routing: routing)
+        default:
+            throw TonoAPIClient.APIError.invalidResponse
+        }
+        if let servedDigest, servedDigest != computed {
+            throw TonoAPIClient.APIError.invalidResponse
+        }
+        return computed
     }
 
     /// #582: what Connect would dial from memory now, as an offline grant
@@ -471,6 +676,22 @@ extension AppState {
     /// forever is its own outage.
     func applyManagedCatalogToRuntime() {
         guard isConnected else { return }
+        if strictRoutingSessionActive {
+            catalogApplyDeferralCount = 0
+            managedCatalogReloadPending = false
+            autoConnectRequested = false
+            protectedReconnectPausedForUserAction = true
+            protectedReconnectPauseLiftsOnNetworkChange = false
+            connectionCoordinator.cancelReconnectTasks()
+            isProtectedReconnectScheduled = false
+            protectedReconnectNextAttemptAt = nil
+            disconnect(releaseKillSwitch: false)
+            isProtectionBlocked = true
+            errorMessage = String(
+                localized: "Your routing configuration changed. Strict mode is still blocking traffic. Click Restore internet before reconnecting."
+            )
+            return
+        }
         if hasInFlightProxiedStream,
            catalogApplyDeferralCount < Self.catalogApplyMaximumDeferrals {
             catalogApplyDeferralCount += 1
@@ -506,6 +727,8 @@ extension AppState {
         managedCatalogDigest = nil
         managedCatalogRoutingToken = nil
         managedCatalogRouting = nil
+        managedCatalogReloadPending = false
+        connectingCatalogBaseline = nil
         refreshTrafficInfrastructureDestinations()
         saveProxyRegionsOnly()
         let processor = managedCatalogProcessor
@@ -545,27 +768,32 @@ extension AppState {
             return nodes.first(where: { proxyTarget($0.name, matches: name) })?.name
         }
 
-        let homeSocks5 = ConfigPipeline.validatedHomeSocks5(routing.homeSocks5)
-        if routing.homeSocks5 != nil, homeSocks5 == nil {
+        let homeTunnel = ConfigPipeline.validatedHomeTunnel(routing.homeTunnel, nodes: nodes)
+        if routing.homeTunnel != nil, homeTunnel == nil {
+            throw TonoAPIClient.APIError.invalidResponse
+        }
+        let validatedSocks5 = ConfigPipeline.validatedHomeSocks5(routing.homeSocks5)
+        if routing.homeSocks5 != nil, validatedSocks5 == nil {
             // Never include the credential-bearing value in diagnostics.
             throw TonoAPIClient.APIError.invalidResponse
         }
-        // homeSocks5 is the stronger directive: if both arrive in a hand
-        // edited cache, keep exactly one Claude home route.
-        let homeProxy = homeSocks5 == nil
+        let homeSocks5 = homeTunnel == nil ? validatedSocks5 : nil
+        // `homeTunnel` > `homeSocks5` > `homeProxy` precedence.
+        let homeProxy = (homeTunnel == nil && homeSocks5 == nil)
             ? validatedName(routing.homeProxy, field: "homeProxy")
             : nil
-        if homeSocks5 == nil, routing.homeProxy != nil, homeProxy == nil {
+        if homeTunnel == nil, homeSocks5 == nil, routing.homeProxy != nil, homeProxy == nil {
             throw TonoAPIClient.APIError.invalidResponse
         }
         let defaultProxy = validatedName(routing.defaultProxy, field: "defaultProxy")
-        guard homeProxy != nil || homeSocks5 != nil || defaultProxy != nil else {
+        guard homeProxy != nil || homeSocks5 != nil || homeTunnel != nil || defaultProxy != nil else {
             return nil
         }
         return TonoExitCatalogRouting(
             homeProxy: homeProxy,
             defaultProxy: defaultProxy,
-            homeSocks5: homeSocks5
+            homeSocks5: homeSocks5,
+            homeTunnel: homeTunnel
         )
     }
 
@@ -908,10 +1136,22 @@ extension AppState {
     func claudeHomeDialEndpoints(
         excluding selected: ProxyNode?
     ) -> [ConfigPipeline.DialEndpoint] {
+        let allNodes = proxyRegions.flatMap(\.nodes)
+        if let tunnel = managedCatalogRouting?.homeTunnel {
+            guard let target = ConfigPipeline.selectedHomeTunnelExit(
+                selectedNodeName: selected?.name ?? "",
+                tunnel: tunnel,
+                nodes: allNodes
+            ), target.id != selected?.id else {
+                return []
+            }
+            let selectedEndpoints = Set((try? ConfigPipeline.dialEndpoints(for: selected)) ?? [])
+            let targetEndpoints = (try? ConfigPipeline.dialEndpoints(for: target)) ?? []
+            return targetEndpoints.filter { !selectedEndpoints.contains($0) }
+        }
         guard managedCatalogRouting?.homeSocks5 == nil,
               let homeName = managedCatalogRouting?.homeProxy,
-              let home = proxyRegions
-                .flatMap(\.nodes)
+              let home = allNodes
                 .first(where: { proxyTarget($0.name, matches: homeName) }),
               home.id != selected?.id
         else { return [] }

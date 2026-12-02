@@ -353,12 +353,21 @@ final class AppState {
     /// Whether Claude / assistant traffic is dynamically routed via residential upstream.
     var isClaudeHomeActive: Bool {
         guard isConnected else { return false }
-        return managedCatalogRouting?.homeSocks5 != nil || managedCatalogRouting?.homeProxy != nil
+        return managedCatalogRouting?.hasResidentialHome == true || managedCatalogRouting?.homeProxy != nil
     }
     var isClaudeHomeConfigured: Bool {
-        managedCatalogRouting?.homeSocks5 != nil || managedCatalogRouting?.homeProxy != nil
+        managedCatalogRouting?.hasResidentialHome == true || managedCatalogRouting?.homeProxy != nil
+    }
+    struct CatalogRuntimeBaseline {
+        let selectedNodeName: String?
+        let selectedNode: ProxyNode?
+        let homeNode: ProxyNode?
+        let homeTunnel: TonoExitCatalogHomeTunnel?
+        let homeTunnelExits: [ProxyNode]
+        let routingToken: String?
     }
     var managedCatalogReloadPending = false
+    var connectingCatalogBaseline: CatalogRuntimeBaseline?
     var managedTrafficPolicy = TonoTrafficPolicy(
         version: 1,
         domains: [],
@@ -3012,6 +3021,7 @@ final class AppState {
             claudeHomeNodeName: managedCatalogRouting?.homeProxy,
             defaultNodeName: managedCatalogRouting?.defaultProxy,
             claudeHomeSocks5: managedCatalogRouting?.homeSocks5,
+            claudeHomeTunnel: managedCatalogRouting?.homeTunnel,
             allowLocalNetworkDevices: localNetwork.allow,
             localNetworkDevicesGeneration: localNetwork.generation
         )

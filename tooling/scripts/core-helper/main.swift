@@ -450,7 +450,9 @@ func ownedRuntimeConfigIsSafe(_ contents: String) -> Bool {
     switch ThreeTierRoutingContract.routingMode(of: object) {
     case "three-tier": admitted = ThreeTierRoutingContract.admits(object)
     case "ai-home": admitted = ThreeTierRoutingContract.admitsAIHome(object)
-    case "stable": admitted = route["final"] as? String == "Tono-Exit"
+    case "stable":
+        admitted = route["final"] as? String == "Tono-Exit"
+            && ThreeTierRoutingContract.admitsHomeTunnelOutbounds(outbounds)
     default: admitted = false
     }
     return safe(object) && admitted
@@ -1008,6 +1010,133 @@ func runOwnedRuntimeContractSelfTests() -> Bool {
         guard ownedRuntimeConfigIsSafe(aiText(cased)),
               let bound = CoreManager.foldedRuntime(Data(aiText(cased).utf8)),
               ThreeTierRoutingContract.routingMode(of: bound) == "ai-home" else { return false }
+
+        // Node-home selector + paired hidden VLESS TCP outbounds (without detour).
+        let baseVlessTLS: [String: Any] = [
+            "enabled": true,
+            "server_name": "www.microsoft.com",
+            "utls": ["enabled": true, "fingerprint": "chrome"],
+            "reality": ["enabled": true, "public_key": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08", "short_id": "0123456789abcdef"],
+        ]
+        let pairedExit: [String: Any] = [
+            "type": "vless", "tag": "Fixture Cloud", "server": "203.0.113.7", "server_port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111", "network": "tcp",
+            "tls": baseVlessTLS, "flow": "xtls-rprx-vision",
+        ]
+        let homeVless: [String: Any] = [
+            "type": "vless", "tag": "Tono-Home-Fixture Cloud", "server": "203.0.113.7", "server_port": 443,
+            "uuid": "22222222-2222-4222-8222-222222222222", "network": "tcp",
+            "tls": baseVlessTLS, "flow": "xtls-rprx-vision",
+        ]
+        let exitSel: [String: Any] = [
+            "type": "selector", "tag": "Tono-Exit", "outbounds": ["Fixture Cloud"], "default": "Fixture Cloud",
+        ]
+        let homeSel: [String: Any] = [
+            "type": "selector", "tag": "Tono-Home-Residential", "outbounds": ["Tono-Home-Fixture Cloud"],
+            "default": "Tono-Home-Fixture Cloud", "interrupt_exist_connections": true,
+        ]
+        var tunnelThreeTier = runtime
+        tunnelThreeTier["route"] = graph["route"]
+        tunnelThreeTier["dns"] = graph["dns"]
+        tunnelThreeTier["outbounds"] = [pairedExit, homeVless, exitSel, homeSel, graph["direct_outbound"] as! [String: Any]]
+        var tunnelAIHome = aiHome
+        tunnelAIHome["outbounds"] = [pairedExit, homeVless, exitSel, homeSel, aiGraph["direct_outbound"] as! [String: Any]]
+        var tunnelStable = try JSONSerialization.jsonObject(with: Data(valid.utf8)) as! [String: Any]
+        tunnelStable["outbounds"] = [pairedExit, homeVless, exitSel, homeSel]
+        guard ThreeTierRoutingContract.admits(tunnelThreeTier), ownedRuntimeConfigIsSafe(aiText(tunnelThreeTier)),
+              ThreeTierRoutingContract.admitsAIHome(tunnelAIHome), ownedRuntimeConfigIsSafe(aiText(tunnelAIHome)),
+              ownedRuntimeConfigIsSafe(aiText(tunnelStable)) else { return false }
+
+        // Tamper checks on node-home pairing.
+        var badServer = tunnelThreeTier
+        var badHomeOut = homeVless
+        badHomeOut["server"] = "203.0.113.99"
+        badServer["outbounds"] = [pairedExit, badHomeOut, exitSel, homeSel, graph["direct_outbound"] as! [String: Any]]
+        var badDetour = tunnelThreeTier
+        var detourHome = homeVless
+        detourHome["detour"] = "Tono-Exit"
+        badDetour["outbounds"] = [pairedExit, detourHome, exitSel, homeSel, graph["direct_outbound"] as! [String: Any]]
+        var sameUUID = tunnelThreeTier
+        var reusedHome = homeVless
+        reusedHome["uuid"] = pairedExit["uuid"]
+        sameUUID["outbounds"] = [pairedExit, reusedHome, exitSel, homeSel, graph["direct_outbound"] as! [String: Any]]
+        var mixedExit = tunnelThreeTier
+        mixedExit["outbounds"] = [
+            pairedExit, homeVless,
+            ["type": "selector", "tag": "Tono-Exit", "outbounds": ["Fixture Cloud", "Tono-Home-Fixture Cloud"], "default": "Fixture Cloud"],
+            homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+        var orphanHome = tunnelStable
+        var extraHome = homeVless
+        extraHome["tag"] = "Tono-Home-Orphan"
+        orphanHome["outbounds"] = [pairedExit, homeVless, extraHome, exitSel, homeSel]
+        var coexistingSocks = tunnelThreeTier
+        coexistingSocks["outbounds"] = [
+            pairedExit, homeVless, exitSel, homeSel, graph["direct_outbound"] as! [String: Any],
+            ["type": "socks", "tag": "Tono-Home-Residential-Legacy", "server": "203.0.113.60", "server_port": 11080,
+             "version": "5", "username": "u", "password": "p", "network": "tcp", "detour": "Tono-Exit"],
+        ]
+        var noRealityBase = pairedExit
+        var strippedTLS = baseVlessTLS
+        strippedTLS.removeValue(forKey: "reality")
+        noRealityBase["tls"] = strippedTLS
+        var noRealityHome = homeVless
+        noRealityHome["tls"] = strippedTLS
+        var noRealityDoc = tunnelThreeTier
+        noRealityDoc["outbounds"] = [noRealityBase, noRealityHome, exitSel, homeSel, graph["direct_outbound"] as! [String: Any]]
+
+        let secondExit: [String: Any] = [
+            "type": "vless", "tag": "Fixture Cloud Two", "server": "203.0.113.8", "server_port": 443,
+            "uuid": "33333333-3333-4333-8333-333333333333", "network": "tcp",
+            "tls": baseVlessTLS, "flow": "xtls-rprx-vision",
+        ]
+        var crossPairHome = homeVless
+        crossPairHome["uuid"] = secondExit["uuid"]
+        var crossPairDoc = tunnelThreeTier
+        crossPairDoc["outbounds"] = [
+            pairedExit, secondExit, crossPairHome,
+            ["type": "selector", "tag": "Tono-Exit", "outbounds": ["Fixture Cloud", "Fixture Cloud Two"], "default": "Fixture Cloud"],
+            homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+        var placeholderRealityBase = pairedExit
+        var badRealityTLS = baseVlessTLS
+        if var reality = badRealityTLS["reality"] as? [String: Any] {
+            reality["public_key"] = "key"
+            badRealityTLS["reality"] = reality
+        }
+        placeholderRealityBase["tls"] = badRealityTLS
+        var placeholderRealityHome = homeVless
+        placeholderRealityHome["tls"] = badRealityTLS
+        var placeholderRealityDoc = tunnelThreeTier
+        placeholderRealityDoc["outbounds"] = [
+            placeholderRealityBase, placeholderRealityHome, exitSel, homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+
+        var unhyphenatedCloud = pairedExit
+        unhyphenatedCloud["uuid"] = "22222222222242228222222222222222"
+        var unhyphenatedCloudDoc = tunnelThreeTier
+        unhyphenatedCloudDoc["outbounds"] = [
+            unhyphenatedCloud, homeVless, exitSel, homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+
+        var numericBoolHome = homeVless
+        var numericBoolTLS = baseVlessTLS
+        numericBoolTLS["enabled"] = NSNumber(value: 1)
+        numericBoolHome["tls"] = numericBoolTLS
+        var numericBoolDoc = tunnelThreeTier
+        numericBoolDoc["outbounds"] = [
+            pairedExit, numericBoolHome, exitSel, homeSel, graph["direct_outbound"] as! [String: Any],
+        ]
+
+        var loneVlessStable = tunnelStable
+        var rogueHome = pairedExit
+        rogueHome["tag"] = "Tono-Home-Residential"
+        loneVlessStable["outbounds"] = [pairedExit, exitSel, rogueHome]
+        guard ![badServer, badDetour, sameUUID, mixedExit, coexistingSocks, noRealityDoc, crossPairDoc, placeholderRealityDoc, unhyphenatedCloudDoc, numericBoolDoc].contains(where: {
+                  ThreeTierRoutingContract.admits($0) || ownedRuntimeConfigIsSafe(aiText($0))
+              }),
+              !ownedRuntimeConfigIsSafe(aiText(orphanHome)),
+              !ownedRuntimeConfigIsSafe(aiText(loneVlessStable)) else { return false }
     } catch { return false }
     return ownedRuntimeConfigIsSafe(valid)
         // DIRECT final is only legal inside the exact protected three-tier

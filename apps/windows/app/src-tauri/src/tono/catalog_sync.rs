@@ -254,9 +254,29 @@ pub(crate) fn residential_routing_changed(
     next_routing: Option<&tono_core::CatalogRouting>,
     next_nodes: &[ValidatedNode],
 ) -> bool {
+    fn tunnel_nodes<'a>(
+        tunnel: Option<&tono_core::CatalogHomeTunnel>,
+        nodes: &'a [ValidatedNode],
+    ) -> Option<Vec<Option<&'a ValidatedNode>>> {
+        tunnel.map(|tunnel| {
+            tunnel
+                .exit_base_names
+                .iter()
+                .map(|base| {
+                    nodes
+                        .iter()
+                        .find(|node| !node.is_hysteria2() && node.name == *base)
+                })
+                .collect()
+        })
+    }
+    let previous_tunnel = previous_routing.and_then(|routing| routing.home_tunnel.as_ref());
+    let next_tunnel = next_routing.and_then(|routing| routing.home_tunnel.as_ref());
     let previous_home = previous_routing.and_then(|routing| routing.home_proxy.as_deref());
     let next_home = next_routing.and_then(|routing| routing.home_proxy.as_deref());
-    previous_home != next_home
+    previous_tunnel != next_tunnel
+        || tunnel_nodes(previous_tunnel, previous_nodes) != tunnel_nodes(next_tunnel, next_nodes)
+        || previous_home != next_home
         || previous_routing.and_then(|routing| routing.home_socks5.as_ref())
             != next_routing.and_then(|routing| routing.home_socks5.as_ref())
         || previous_home.and_then(|name| previous_nodes.iter().find(|node| node.name == name))
@@ -306,11 +326,54 @@ pub fn install_and_persist(
     }
 }
 
+pub(crate) fn resolve_node_home_capability(
+    prefers_sing_box: bool,
+    image_authenticated: bool,
+    probed_service_support: Option<bool>,
+    last_confirmed: &mut Option<bool>,
+) -> bool {
+    if !prefers_sing_box || !image_authenticated {
+        return false;
+    }
+    if let Some(supported) = probed_service_support {
+        *last_confirmed = Some(supported);
+        return supported;
+    }
+    last_confirmed.unwrap_or(false)
+}
+
+async fn accepts_node_home(state: &Arc<TonoState>) -> bool {
+    let installation_id = { state.lock().await.installation_id.clone() };
+    if !connection::prefers_sing_box(&installation_id)
+        || !connection::sing_box_image_is_authenticated().await
+    {
+        return false;
+    }
+    let probed = match tokio::time::timeout(Duration::from_secs(2), tono_service_protocol::get_version()).await {
+        Ok(Ok(response)) if response.code == 0 => response
+            .data
+            .as_ref()
+            .map(tono_service_protocol::ProtocolInfo::supports_node_home),
+        _ => None,
+    };
+    let mut inner = state.lock().await;
+    resolve_node_home_capability(
+        true,
+        true,
+        probed,
+        &mut inner.node_home_service_supported,
+    )
+}
+
 /// An account-scoped fetch + install cycle. A late response from login/session restore is
 /// discarded before it can persist or publish data for a session that has already signed out.
 async fn sync_once_inner(state: &Arc<TonoState>, app: &AppHandle, auth_generation: u64) -> Result<(), SyncFailure> {
     let client = { state.lock().await.client.clone() };
-    let response = client.exit_catalog().await.map_err(SyncFailure::from_api)?;
+    let accept_node_home = accepts_node_home(state).await;
+    let response = client
+        .exit_catalog_with_capabilities(accept_node_home)
+        .await
+        .map_err(SyncFailure::from_api)?;
 
     // A hot switch must not derive H2's WFP permits while the live runtime still dials H1.
     // Retain the selection/policy writer until a residential rebuild has settled.
@@ -946,6 +1009,64 @@ mod tests {
         }), &next_nodes));
     }
 
+    #[test]
+    fn residential_routing_change_tracks_home_tunnel_and_referenced_vless_exits() {
+        let exit_a = node("exit-a");
+        let mut exit_a_hy2 = node("exit-a");
+        exit_a_hy2.protocol = tono_core::node::NodeProtocol::Hysteria2;
+        exit_a_hy2.port = 9443;
+        let exit_b = node("exit-b");
+        let prev_nodes = vec![exit_a.clone(), exit_a_hy2.clone(), exit_b.clone()];
+        let prev = tono_core::CatalogRouting {
+            home_tunnel: Some(tono_core::CatalogHomeTunnel {
+                home_exit_id: "home-1".into(),
+                client_uuid: "11111111-2222-4333-8444-555555555555".into(),
+                exit_base_names: vec!["exit-a".into()],
+            }),
+            ..Default::default()
+        };
+
+        // hy2 sibling port change does not affect the VLESS homeTunnel outbound.
+        let mut hy2_only_nodes = prev_nodes.clone();
+        hy2_only_nodes[1].port = 9444;
+        assert!(!residential_routing_changed(
+            Some(&prev),
+            &prev_nodes,
+            Some(&prev),
+            &hy2_only_nodes
+        ));
+
+        // client_uuid rotation or exit_base_names change triggers rebuild.
+        let mut rotated_uuid = prev.clone();
+        rotated_uuid.home_tunnel.as_mut().unwrap().client_uuid =
+            "22222222-2222-4333-8444-555555555555".into();
+        assert!(residential_routing_changed(
+            Some(&prev),
+            &prev_nodes,
+            Some(&rotated_uuid),
+            &prev_nodes
+        ));
+
+        let mut grown_bases = prev.clone();
+        grown_bases.home_tunnel.as_mut().unwrap().exit_base_names.push("exit-b".into());
+        assert!(residential_routing_changed(
+            Some(&prev),
+            &prev_nodes,
+            Some(&grown_bases),
+            &prev_nodes
+        ));
+
+        // Referenced VLESS exit endpoint/UUID change triggers rebuild.
+        let mut changed_exit = prev_nodes.clone();
+        changed_exit[0].port = 8443;
+        assert!(residential_routing_changed(
+            Some(&prev),
+            &prev_nodes,
+            Some(&prev),
+            &changed_exit
+        ));
+    }
+
     /// H13-F2: waking from an 8 h sleep yields one catch-up sync, not one
     /// authenticated catalog + policy round per missed 300 s period.
     #[tokio::test(start_paused = true)]
@@ -1295,6 +1416,7 @@ mod tests {
             updated_at: None,
             routing: None,
             routing_sha256: None,
+            routing_digest_version: None,
             hy2_auto_switch: false,
         }
     }
@@ -1471,5 +1593,31 @@ mod tests {
         let err = install_and_persist(&effect.tracker, &cache, &catalog(4)).unwrap_err();
         assert_eq!(err, CatalogError::StaleRevision);
         assert_eq!(effect.tracker.current_revision(), 5);
+    }
+
+    #[test]
+    fn resolve_node_home_capability_requires_authenticated_sing_box_and_preserves_last_service_answer() {
+        let mut confirmed = None;
+        // Transient probe timeout before any confirmation -> false.
+        assert!(!super::resolve_node_home_capability(true, true, None, &mut confirmed));
+        assert_eq!(confirmed, None);
+
+        // Answered Service < rev 25 -> false and remembered.
+        assert!(!super::resolve_node_home_capability(true, true, Some(false), &mut confirmed));
+        assert_eq!(confirmed, Some(false));
+        assert!(!super::resolve_node_home_capability(true, true, None, &mut confirmed));
+
+        // Answered Service >= rev 25 -> true and preserved across transient None probes.
+        assert!(super::resolve_node_home_capability(true, true, Some(true), &mut confirmed));
+        assert_eq!(confirmed, Some(true));
+        assert!(super::resolve_node_home_capability(true, true, None, &mut confirmed));
+
+        // Unauthenticated sing-box image or Mihomo preference refuses node-home immediately.
+        assert!(!super::resolve_node_home_capability(true, false, Some(true), &mut confirmed));
+        assert!(!super::resolve_node_home_capability(false, true, Some(true), &mut confirmed));
+
+        // Explicitly answered downgrade updates confirmation back to false.
+        assert!(!super::resolve_node_home_capability(true, true, Some(false), &mut confirmed));
+        assert_eq!(confirmed, Some(false));
     }
 }

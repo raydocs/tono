@@ -484,6 +484,7 @@ pub(super) fn spawn_optional_direct_after_connected(
     nodes: Vec<ValidatedNode>,
     home_node: Option<ValidatedNode>,
     home_socks5: Option<tono_core::CatalogHomeSocks5>,
+    home_tunnel: Option<tono_core::CatalogHomeTunnel>,
     secret: String,
     controller_port: u16,
     mixed_port: u16,
@@ -505,6 +506,7 @@ pub(super) fn spawn_optional_direct_after_connected(
             &nodes,
             home_node.as_ref(),
             home_socks5.as_ref(),
+            home_tunnel.as_ref(),
             generation,
             &secret,
             controller_port,
@@ -589,6 +591,7 @@ pub(super) async fn apply_cloud_policy(
     nodes: &[ValidatedNode],
     home_node: Option<&ValidatedNode>,
     home_socks5: Option<&tono_core::CatalogHomeSocks5>,
+    home_tunnel: Option<&tono_core::CatalogHomeTunnel>,
     generation: u64,
     original_secret: &str,
     controller_port: u16,
@@ -732,6 +735,7 @@ pub(super) async fn apply_cloud_policy(
             nodes,
             home_node,
             home_socks5,
+            home_tunnel,
             generation,
             original_secret,
             controller_port,
@@ -750,6 +754,16 @@ pub(super) async fn apply_cloud_policy(
     // A suffix-only plan emits no rules without native-app pins. Opening the reload bracket
     // for an empty graph would retract the healthy TUN permit and then fail controller read-back.
     if expected_controller_rules.is_empty() {
+        return Ok(None);
+    }
+
+    if home_tunnel.is_some() {
+        skip_optional_direct_policy(
+            state,
+            generation,
+            "optional Mihomo DIRECT reload refused while node-side residential routing is active".to_string(),
+        )
+        .await;
         return Ok(None);
     }
 
@@ -856,7 +870,7 @@ pub(super) async fn apply_cloud_policy(
                     .web_suffix_rules
                     .iter()
                     .any(|(suffix, _)| tono_core::config::is_address_free_web_suffix(suffix))),
-        home_node.is_some() || home_socks5.is_some(),
+        home_node.is_some() || home_socks5.is_some() || home_tunnel.is_some(),
         plan.tcp_wechat_rules.len(),
         plan.tcp_web_rules.len(),
         plan.udp_wechat_rules.len(),
@@ -1832,6 +1846,7 @@ async fn replace_sing_box_for_direct(
     nodes: &[ValidatedNode],
     home_node: Option<&ValidatedNode>,
     home_socks5: Option<&tono_core::CatalogHomeSocks5>,
+    home_tunnel: Option<&tono_core::CatalogHomeTunnel>,
     generation: u64,
     secret: &str,
     controller_port: u16,
@@ -1846,6 +1861,7 @@ async fn replace_sing_box_for_direct(
     let routing = CatalogRouting {
         home_proxy: home_node.map(|home| home.name.clone()),
         home_socks5: home_socks5.cloned(),
+        home_tunnel: home_tunnel.cloned(),
         ..CatalogRouting::default()
     };
     let ports = RuntimePorts {
@@ -2786,6 +2802,7 @@ mod cancellation_tests {
             &state,
             node,
             &nodes,
+            None,
             None,
             None,
             12,

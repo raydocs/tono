@@ -121,9 +121,14 @@ pub(super) async fn ensure_service_ready() -> Result<(), String> {
     }
 }
 
-pub(super) async fn select_exit_group(secret: &str, port: u16, name: &str) -> Result<(), String> {
+pub(super) async fn select_proxy_group(
+    secret: &str,
+    port: u16,
+    group: &str,
+    name: &str,
+) -> Result<(), String> {
     let client = controller_client(Duration::from_secs(3))?;
-    let url = controller_url(port, &format!("/proxies/{EXIT_GROUP_NAME}"));
+    let url = controller_url(port, &format!("/proxies/{group}"));
     let response = client
         .put(url)
         .bearer_auth(secret)
@@ -136,6 +141,10 @@ pub(super) async fn select_exit_group(secret: &str, port: u16, name: &str) -> Re
     } else {
         Err(format!("selector returned {}", response.status()))
     }
+}
+
+pub(super) async fn select_exit_group(secret: &str, port: u16, name: &str) -> Result<(), String> {
+    select_proxy_group(secret, port, EXIT_GROUP_NAME, name).await
 }
 
 /// The controller HTTP client. C2: the total timeout is per call site, because one of them (the

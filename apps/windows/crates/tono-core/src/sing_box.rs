@@ -159,10 +159,11 @@ pub fn build_synthetic_offline_draft(
         .ok_or(UntrustedSnapshot)?;
     if routing.contains_key("homeProxy")
         || routing.contains_key("homeSocks5")
+        || routing.contains_key("homeTunnel")
         || catalog
             .routing
             .as_ref()
-            .is_some_and(|r| r.home_proxy.is_some() || r.home_socks5.is_some())
+            .is_some_and(|r| r.home_proxy.is_some() || r.has_residential_home())
     {
         return Err(UnsupportedHomeRoute);
     }
@@ -442,6 +443,7 @@ mod tests {
                 updated_at: None,
                 routing: None,
                 routing_sha256: None,
+                routing_digest_version: None,
                 hy2_auto_switch: false,
             };
             let policy = TonoTrafficPolicyResponse {

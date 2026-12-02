@@ -442,7 +442,8 @@
       "releaseUnfinished": "Tono already restored the internet once by itself, but the last restore has still not fully finished, so it cannot connect yet. Wait a moment and press Connect again; if it keeps failing, contact support.",
       "releaseNeedsRestart": "Tono could not confirm that its last network change finished, so the PC needs one restart. After restarting, just press Connect.",
       "releaseRecordCorrupt": "Tono cannot read the record of the last internet restore, so it will not connect. Restart the PC; if that does not help, contact support.",
-      "staleGeneration": "This attempt was cancelled because a newer one took over. Connect again."
+      "staleGeneration": "This attempt was cancelled because a newer one took over. Connect again.",
+      "strictRoutingChanged": "Your routing configuration changed. Strict mode is still blocking traffic. Click Restore internet before reconnecting."
     },
     "status": {
       "connecting": "Connecting",

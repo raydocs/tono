@@ -303,6 +303,9 @@ pub fn admit_node(value: &serde_yaml_ng::Value) -> Result<ValidatedNode, NodeRej
     if name.is_empty() || name.len() > 128 || name.chars().any(is_forbidden_scalar_char) {
         return Err(NodeRejection::BadName);
     }
+    if name.starts_with(crate::config::HOME_TUNNEL_OUTBOUND_PREFIX) {
+        return Err(NodeRejection::DuplicateOrReservedName(name.to_string()));
+    }
     if raw.kind == "hysteria2" {
         if has_raw_key("down-mbps") && raw.down_mbps.is_none() {
             return Err(NodeRejection::BadDownMbps);
@@ -448,6 +451,9 @@ fn admit_hysteria2(raw: RawProxy) -> Result<ValidatedNode, NodeRejection> {
     if name.is_empty() || name.len() > 128 || name.chars().any(is_forbidden_scalar_char) {
         return Err(NodeRejection::BadName);
     }
+    if name.starts_with(crate::config::HOME_TUNNEL_OUTBOUND_PREFIX) {
+        return Err(NodeRejection::DuplicateOrReservedName(name.to_string()));
+    }
     if raw.skip_cert_verify == Some(true) {
         return Err(NodeRejection::SkipCertVerify);
     }
@@ -552,7 +558,9 @@ pub fn validate_node_set(nodes: &[ValidatedNode]) -> Result<(), NodeRejection> {
     }
     let mut names: HashSet<&str> = RESERVED_NODE_NAMES.iter().copied().collect();
     for node in nodes {
-        if !names.insert(node.name.as_str()) {
+        if node.name.starts_with(crate::config::HOME_TUNNEL_OUTBOUND_PREFIX)
+            || !names.insert(node.name.as_str())
+        {
             return Err(NodeRejection::DuplicateOrReservedName(node.name.clone()));
         }
     }

@@ -13,7 +13,12 @@ nonisolated struct ActivityRouteExplanation: Codable {
         // matched rule or the selected exit cannot prove where this flow went.
         guard let terminal = connection.chains.first else { path = .unknown; return }
         if terminal.uppercased().hasPrefix("REJECT") { path = .blocked }
-        else if terminal == residentialTerminal { path = .residential }
+        else if terminal == residentialTerminal
+            || (residentialTerminal == ConfigPipeline.homeResidentialProxyName
+                && terminal.hasPrefix(ConfigPipeline.homeTunnelOutboundPrefix)
+                && terminal.count > ConfigPipeline.homeTunnelOutboundPrefix.count) {
+            path = .residential
+        }
         else if ["DIRECT", ConfigPipeline.directProxyName, ConfigPipeline.webDirectProxyName].contains(terminal) { path = .direct }
         else if catalog.contains(where: { $0.name == terminal }) { path = .cloud }
         else { path = .unknown }

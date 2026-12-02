@@ -768,4 +768,12 @@ describe('stable diagnostic copy', () => {
     )
     expect(copied).toContain('Recent Core log: not correlated to this attempt')
   })
+
+  it('maps TONO_STRICT_ROUTING_CHANGED to the strict routing changed key', () => {
+    const described = describeTonoActionError(
+      'TONO_STRICT_ROUTING_CHANGED: Your routing configuration changed. Strict mode is still blocking traffic. Click Restore internet before reconnecting.',
+      (key) => key,
+    )
+    expect(described.message).toBe('tono.dashboard.errors.strictRoutingChanged')
+  })
 })

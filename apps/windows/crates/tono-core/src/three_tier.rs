@@ -14,6 +14,8 @@ pub const CHINA_DNS: &str = "Tono-ThreeTier-China-DNS";
 pub const AI_HOME_DIRECT: &str = "Tono-AIHome-Direct";
 pub const AI_HOME_HOME_DNS: &str = "Tono-AIHome-Home-DNS";
 pub const AI_HOME_CHINA_DNS: &str = "Tono-AIHome-China-DNS";
+pub const HOME_TUNNEL_SELECTOR: &str = "Tono-Home-Residential";
+pub const HOME_TUNNEL_OUTBOUND_PREFIX: &str = "Tono-Home-";
 const TEMPLATE: &str = include_str!("../../../../../tooling/scripts/sing-box/three-tier-template.json");
 const AI_HOME_TEMPLATE: &str = include_str!("../../../../../tooling/scripts/sing-box/ai-home-template.json");
 
@@ -197,6 +199,273 @@ pub fn admit_ai_home_runtime(runtime: &Value) -> Result<bool, String> {
     admit_variant(runtime, Variant::AiHome)
 }
 
+fn is_hyphenated_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, byte)| match idx {
+        8 | 13 | 18 | 23 => *byte == b'-',
+        _ => byte.is_ascii_hexdigit(),
+    })
+}
+
+fn valid_reality_tls(tls: &Value) -> bool {
+    use base64::Engine as _;
+
+    let Some(obj) = tls.as_object() else {
+        return false;
+    };
+    let Some(server_name) = obj.get("server_name").and_then(Value::as_str) else {
+        return false;
+    };
+    if obj.len() != 4
+        || obj.get("enabled").and_then(Value::as_bool) != Some(true)
+        || server_name.is_empty()
+        || server_name.len() > 253
+        || server_name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7F || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some(utls) = obj.get("utls").and_then(Value::as_object) else {
+        return false;
+    };
+    if utls.len() != 2
+        || utls.get("enabled").and_then(Value::as_bool) != Some(true)
+        || utls.get("fingerprint").and_then(Value::as_str) != Some("chrome")
+    {
+        return false;
+    }
+    let Some(reality) = obj.get("reality").and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(pk) = reality.get("public_key").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(sid) = reality.get("short_id").and_then(Value::as_str) else {
+        return false;
+    };
+    reality.len() == 3
+        && reality.get("enabled").and_then(Value::as_bool) == Some(true)
+        && pk.len() == 43
+        && pk
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(pk)
+            .is_ok_and(|raw| raw.len() == 32)
+        && !sid.is_empty()
+        && sid.len() <= 16
+        && sid.len().is_multiple_of(2)
+        && sid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Admit node-side residential `"Tono-Home-Residential"` `selector` + paired
+/// `"Tono-Home-<ExitBase>"` VLESS TCP outbounds (no `detour`, distinct `h:` UUID,
+/// 1:1 pairing with a catalog VLESS outbound in `"Tono-Exit"`).
+/// When `require_present` is `false`, returns `Ok(false)` if no node-home selector
+/// or `"Tono-Home-*"` outbound appears.
+pub fn admit_home_tunnel_outbounds(
+    outbounds: &[Value],
+    require_present: bool,
+) -> Result<bool, String> {
+    let fail = || "homeTunnel residential outbounds violate pairing contract".to_owned();
+    let mut tags = std::collections::BTreeSet::new();
+    for outbound in outbounds {
+        let tag = outbound["tag"].as_str().ok_or_else(fail)?;
+        if !tags.insert(tag) {
+            return Err(fail());
+        }
+    }
+    let home_residential_matches: Vec<&Value> = outbounds
+        .iter()
+        .filter(|outbound| outbound["tag"] == HOME_TUNNEL_SELECTOR)
+        .collect();
+    if home_residential_matches
+        .iter()
+        .any(|outbound| outbound["type"] != "selector" && outbound["type"] != "socks")
+    {
+        return Err(fail());
+    }
+    let has_home_selector = home_residential_matches
+        .iter()
+        .any(|outbound| outbound["type"] == "selector");
+    let home_prefixed: Vec<&Value> = outbounds
+        .iter()
+        .filter(|outbound| {
+            outbound["tag"]
+                .as_str()
+                .is_some_and(|tag| tag.starts_with(HOME_TUNNEL_OUTBOUND_PREFIX) && tag != HOME_TUNNEL_SELECTOR)
+        })
+        .collect();
+    if !has_home_selector && home_prefixed.is_empty() {
+        return if require_present {
+            Err(fail())
+        } else {
+            Ok(false)
+        };
+    }
+    if outbounds.iter().any(|outbound| outbound["type"] == "socks") {
+        return Err(fail());
+    }
+    let home_selectors = home_residential_matches;
+    if home_selectors.len() != 1 {
+        return Err(fail());
+    }
+    let home_sel = home_selectors[0];
+    let Some(sel_obj) = home_sel.as_object() else {
+        return Err(fail());
+    };
+    if sel_obj.len() != 5
+        || !sel_obj.contains_key("type")
+        || !sel_obj.contains_key("tag")
+        || !sel_obj.contains_key("outbounds")
+        || !sel_obj.contains_key("default")
+        || !sel_obj.contains_key("interrupt_exist_connections")
+        || home_sel["type"] != "selector"
+        || home_sel["interrupt_exist_connections"].as_bool() != Some(true)
+    {
+        return Err(fail());
+    }
+    let home_choices = home_sel["outbounds"]
+        .as_array()
+        .filter(|choices| !choices.is_empty())
+        .ok_or_else(fail)?;
+    let Some(default_choice) = home_sel["default"].as_str() else {
+        return Err(fail());
+    };
+    let mut choice_tags = std::collections::BTreeSet::new();
+    for choice in home_choices {
+        let Some(tag) = choice.as_str() else {
+            return Err(fail());
+        };
+        if !choice_tags.insert(tag) {
+            return Err(fail());
+        }
+    }
+    if !choice_tags.contains(default_choice) || choice_tags.len() != home_prefixed.len() {
+        return Err(fail());
+    }
+    let exit_sel = outbounds
+        .iter()
+        .find(|outbound| outbound["tag"] == "Tono-Exit")
+        .ok_or_else(fail)?;
+    let exit_choices = exit_sel["outbounds"]
+        .as_array()
+        .filter(|choices| !choices.is_empty())
+        .ok_or_else(fail)?;
+    if exit_sel["type"] != "selector"
+        || exit_choices.iter().any(|choice| {
+            choice
+                .as_str()
+                .is_some_and(|tag| tag.starts_with(HOME_TUNNEL_OUTBOUND_PREFIX))
+        })
+    {
+        return Err(fail());
+    }
+    let mut cloud_vless_uuids = std::collections::BTreeSet::new();
+    for outbound in outbounds.iter().filter(|outbound| outbound["type"] == "vless") {
+        let tag = outbound["tag"].as_str().unwrap_or("");
+        if tag.starts_with(HOME_TUNNEL_OUTBOUND_PREFIX) {
+            continue;
+        }
+        let uuid = outbound["uuid"]
+            .as_str()
+            .filter(|u| is_hyphenated_uuid(u))
+            .ok_or_else(fail)?;
+        cloud_vless_uuids.insert(uuid.to_ascii_lowercase());
+    }
+    let mut expected_home_uuid: Option<String> = None;
+    for home_tag in &choice_tags {
+        if !home_tag.starts_with(HOME_TUNNEL_OUTBOUND_PREFIX)
+            || *home_tag == HOME_TUNNEL_SELECTOR
+            || exit_choices.iter().any(|c| c.as_str() == Some(*home_tag))
+        {
+            return Err(fail());
+        }
+        let base_tag = &home_tag[HOME_TUNNEL_OUTBOUND_PREFIX.len()..];
+        if base_tag.is_empty()
+            || base_tag.ends_with(" · hy2")
+            || !exit_choices.iter().any(|c| c.as_str() == Some(base_tag))
+        {
+            return Err(fail());
+        }
+        let home_out = outbounds
+            .iter()
+            .find(|outbound| outbound["tag"] == *home_tag)
+            .ok_or_else(fail)?;
+        let base_out = outbounds
+            .iter()
+            .find(|outbound| outbound["tag"] == base_tag)
+            .ok_or_else(fail)?;
+        let Some(home_obj) = home_out.as_object() else {
+            return Err(fail());
+        };
+        if !home_obj.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type" | "tag" | "server" | "server_port" | "uuid" | "network" | "tls" | "flow"
+            )
+        }) || home_obj.contains_key("detour")
+            || home_out["type"] != "vless"
+            || home_out["network"] != "tcp"
+            || base_out["type"] != "vless"
+        {
+            return Err(fail());
+        }
+        let h_uuid = home_out["uuid"].as_str().ok_or_else(fail)?;
+        let u_uuid = base_out["uuid"].as_str().ok_or_else(fail)?;
+        let h_uuid_lower = h_uuid.to_ascii_lowercase();
+        if !is_hyphenated_uuid(h_uuid)
+            || h_uuid.eq_ignore_ascii_case(u_uuid)
+            || cloud_vless_uuids.contains(&h_uuid_lower)
+        {
+            return Err(fail());
+        }
+        if expected_home_uuid
+            .as_deref()
+            .is_some_and(|expected| expected != h_uuid_lower)
+        {
+            return Err(fail());
+        }
+        if expected_home_uuid.is_none() {
+            expected_home_uuid = Some(h_uuid_lower);
+        }
+        let server = base_out["server"].as_str().ok_or_else(fail)?;
+        if !public_ipv4(server) || home_out["server"].as_str() != Some(server) {
+            return Err(fail());
+        }
+        let port = base_out["server_port"]
+            .as_u64()
+            .filter(|port| (1..=65535).contains(port))
+            .ok_or_else(fail)?;
+        if home_out["server_port"].as_u64() != Some(port) {
+            return Err(fail());
+        }
+        if !valid_reality_tls(&base_out["tls"]) || home_out["tls"] != base_out["tls"] {
+            return Err(fail());
+        }
+        let flow_matches = match (home_obj.get("flow"), base_out.as_object().and_then(|m| m.get("flow"))) {
+            (None, None) => true,
+            (Some(Value::String(hf)), Some(Value::String(bf))) => hf == bf,
+            _ => false,
+        };
+        if !flow_matches {
+            return Err(fail());
+        }
+    }
+    let prefixed_tags: std::collections::BTreeSet<&str> = home_prefixed
+        .iter()
+        .filter_map(|outbound| outbound["tag"].as_str())
+        .collect();
+    if prefixed_tags != choice_tags {
+        return Err(fail());
+    }
+    Ok(true)
+}
+
 fn admit_variant(runtime: &Value, variant: Variant) -> Result<bool, String> {
     let fail = || format!("{} graph/DNS/outbound binding is not the compiled contract", variant.mode_name());
     let Some(mode) = routing_mode(runtime) else {
@@ -206,41 +475,67 @@ fn admit_variant(runtime: &Value, variant: Variant) -> Result<bool, String> {
         return Ok(false);
     }
     let outbounds = runtime["outbounds"].as_array().ok_or_else(fail)?;
-    let home = outbounds.iter().find(|outbound| outbound["type"] == "socks").ok_or_else(fail)?;
-    let home_tag = home["tag"].as_str().ok_or_else(fail)?;
-    let host = home["server"].as_str().ok_or_else(fail)?;
-    let public = public_ipv4(host) || public_hostname(host);
-    let credential = |key: &str| home[key].as_str().is_some_and(|value| !value.is_empty() && value.len() <= 4096);
-    let expected_home = json!({"type":"socks", "tag":home_tag, "server":home["server"],
-        "server_port":home["server_port"], "version":"5", "username":home["username"],
-        "password":home["password"], "network":"tcp", "detour":"Tono-Exit"});
-    if !public || home_tag != "Tono-Home-Residential" || home != &expected_home
-        || !credential("username") || !credential("password")
-        || !home["server_port"].as_u64().is_some_and(|port| (1..=65535).contains(&port))
-        || outbounds.iter().filter(|outbound| outbound["type"] == "socks").count() != 1 {
-        return Err(fail());
-    }
     let direct_tag = variant.direct_tag();
     let direct = outbounds.iter().find(|outbound| outbound["tag"] == direct_tag).ok_or_else(fail)?;
     let interface = direct["bind_interface"].as_str().ok_or_else(fail)?;
     let fake = runtime["dns"]["servers"][0]["inet4_range"].as_str().ok_or_else(fail)?;
-    let expected = graph_for_variant(home_tag, interface, fake, variant)?;
+    let expected = graph_for_variant(HOME_TUNNEL_SELECTOR, interface, fake, variant)?;
     let mut tags = std::collections::BTreeSet::new();
     let exit = outbounds.iter().find(|outbound| outbound["tag"] == "Tono-Exit").ok_or_else(fail)?;
     let choices = exit["outbounds"].as_array().filter(|choices| !choices.is_empty()).ok_or_else(fail)?;
     if exit["type"] != "selector" || !choices.contains(&exit["default"])
-        || !choices.iter().all(|choice| outbounds.iter().any(|outbound| &outbound["tag"] == choice
-            && matches!(outbound["type"].as_str(), Some("vless" | "hysteria2")))) {
+        || !choices.iter().all(|choice| {
+            choice.as_str().is_some_and(|name| {
+                !name.starts_with(HOME_TUNNEL_OUTBOUND_PREFIX)
+                    && outbounds.iter().any(|outbound| {
+                        outbound["tag"].as_str() == Some(name)
+                            && matches!(outbound["type"].as_str(), Some("vless" | "hysteria2"))
+                    })
+            })
+        })
+    {
         return Err(fail());
     }
     if runtime["route"] != expected["route"] || runtime["dns"] != expected["dns"]
         || direct != &expected["direct_outbound"]
         || outbounds.iter().filter(|outbound| outbound["type"] == "direct").count() != 1
-        || outbounds.iter().filter(|outbound| outbound["type"] == "selector").count() != 1
         || !outbounds.iter().all(|outbound| outbound["tag"].as_str().is_some_and(|tag| tags.insert(tag)))
-        || !outbounds.iter().all(|outbound| matches!(outbound["type"].as_str(), Some("vless" | "hysteria2" | "socks" | "selector" | "direct"))) {
+        || !outbounds.iter().all(|outbound| matches!(outbound["type"].as_str(), Some("vless" | "hysteria2" | "socks" | "selector" | "direct")))
+    {
         return Err(fail());
     }
+    let socks_outbounds: Vec<&Value> = outbounds.iter().filter(|outbound| outbound["type"] == "socks").collect();
+    if !socks_outbounds.is_empty() {
+        if socks_outbounds.len() != 1
+            || outbounds.iter().filter(|outbound| outbound["type"] == "selector").count() != 1
+            || outbounds.iter().any(|outbound| {
+                outbound["tag"]
+                    .as_str()
+                    .is_some_and(|tag| tag.starts_with(HOME_TUNNEL_OUTBOUND_PREFIX) && tag != HOME_TUNNEL_SELECTOR)
+            })
+        {
+            return Err(fail());
+        }
+        let home = socks_outbounds[0];
+        let home_tag = home["tag"].as_str().ok_or_else(fail)?;
+        let host = home["server"].as_str().ok_or_else(fail)?;
+        let public = public_ipv4(host) || public_hostname(host);
+        let credential = |key: &str| home[key].as_str().is_some_and(|value| !value.is_empty() && value.len() <= 4096);
+        let expected_home = json!({"type":"socks", "tag":home_tag, "server":home["server"],
+            "server_port":home["server_port"], "version":"5", "username":home["username"],
+            "password":home["password"], "network":"tcp", "detour":"Tono-Exit"});
+        if !public || home_tag != HOME_TUNNEL_SELECTOR || home != &expected_home
+            || !credential("username") || !credential("password")
+            || !home["server_port"].as_u64().is_some_and(|port| (1..=65535).contains(&port))
+        {
+            return Err(fail());
+        }
+        return Ok(true);
+    }
+    if outbounds.iter().filter(|outbound| outbound["type"] == "selector").count() != 2 {
+        return Err(fail());
+    }
+    admit_home_tunnel_outbounds(outbounds, true)?;
     Ok(true)
 }
 
@@ -416,5 +711,205 @@ mod tests {
                 && rule["outbound"] == "Tono-Exit"
         });
         home_at.zip(cloud_at).is_some_and(|(home, cloud)| home < cloud)
+    }
+
+    #[test]
+    fn admit_home_tunnel_outbounds_accepts_paired_vless_and_rejects_tampering() {
+        let valid_tls = json!({
+            "enabled": true,
+            "server_name": "www.microsoft.com",
+            "utls": {"enabled": true, "fingerprint": "chrome"},
+            "reality": {
+                "enabled": true,
+                "public_key": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08",
+                "short_id": "0123456789abcdef"
+            }
+        });
+        let valid = vec![
+            json!({
+                "type": "vless",
+                "tag": "Exit One",
+                "server": "203.0.113.10",
+                "server_port": 443,
+                "uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "network": "tcp",
+                "tls": valid_tls.clone()
+            }),
+            json!({
+                "type": "selector",
+                "tag": "Tono-Exit",
+                "outbounds": ["Exit One"],
+                "default": "Exit One"
+            }),
+            json!({
+                "type": "vless",
+                "tag": "Tono-Home-Exit One",
+                "server": "203.0.113.10",
+                "server_port": 443,
+                "uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "network": "tcp",
+                "tls": valid_tls.clone()
+            }),
+            json!({
+                "type": "selector",
+                "tag": HOME_TUNNEL_SELECTOR,
+                "outbounds": ["Tono-Home-Exit One"],
+                "default": "Tono-Home-Exit One",
+                "interrupt_exist_connections": true
+            }),
+        ];
+        assert_eq!(admit_home_tunnel_outbounds(&valid, true), Ok(true));
+        assert_eq!(admit_home_tunnel_outbounds(&valid[..2], false), Ok(false));
+        assert!(admit_home_tunnel_outbounds(&valid[..2], true).is_err());
+
+        // Mixed socks + homeTunnel is forbidden.
+        let mut mixed_socks = valid.clone();
+        mixed_socks.push(json!({"type": "socks", "tag": "extra-socks"}));
+        assert!(admit_home_tunnel_outbounds(&mixed_socks, true).is_err());
+
+        // Reused u: UUID on h: outbound is forbidden.
+        let mut reused_uuid = valid.clone();
+        reused_uuid[2]["uuid"] = json!("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        assert!(admit_home_tunnel_outbounds(&reused_uuid, true).is_err());
+
+        // Cross-pair cloud UUID reuse (Home One reuses Exit Two UUID) is forbidden.
+        let mut cross_pair = valid.clone();
+        cross_pair.push(json!({
+            "type": "vless",
+            "tag": "Exit Two",
+            "server": "203.0.113.11",
+            "server_port": 443,
+            "uuid": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "network": "tcp",
+            "tls": valid_tls.clone()
+        }));
+        cross_pair[1]["outbounds"] = json!(["Exit One", "Exit Two"]);
+        cross_pair[2]["uuid"] = json!("cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+        assert!(admit_home_tunnel_outbounds(&cross_pair, true).is_err());
+
+        // Inconsistent h: UUID across two Tono-Home-* outbounds is forbidden.
+        let mut multi_home = valid.clone();
+        multi_home.push(json!({
+            "type": "vless",
+            "tag": "Exit Two",
+            "server": "203.0.113.11",
+            "server_port": 443,
+            "uuid": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "network": "tcp",
+            "tls": valid_tls.clone()
+        }));
+        multi_home.push(json!({
+            "type": "vless",
+            "tag": "Tono-Home-Exit Two",
+            "server": "203.0.113.11",
+            "server_port": 443,
+            "uuid": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            "network": "tcp",
+            "tls": valid_tls.clone()
+        }));
+        multi_home[1]["outbounds"] = json!(["Exit One", "Exit Two"]);
+        multi_home[3]["outbounds"] = json!(["Tono-Home-Exit One", "Tono-Home-Exit Two"]);
+        assert!(admit_home_tunnel_outbounds(&multi_home, true).is_err());
+
+        // Disabled TLS / missing or disabled Reality / disabled uTLS / bad key or short_id on both sides is forbidden.
+        let mut disabled_tls = valid.clone();
+        disabled_tls[0]["tls"]["enabled"] = json!(false);
+        disabled_tls[2]["tls"]["enabled"] = json!(false);
+        assert!(admit_home_tunnel_outbounds(&disabled_tls, true).is_err());
+
+        let mut placeholder_pk = valid.clone();
+        placeholder_pk[0]["tls"]["reality"]["public_key"] = json!("key");
+        placeholder_pk[2]["tls"]["reality"]["public_key"] = json!("key");
+        assert!(admit_home_tunnel_outbounds(&placeholder_pk, true).is_err());
+
+        let mut odd_short_id = valid.clone();
+        odd_short_id[0]["tls"]["reality"]["short_id"] = json!("abc");
+        odd_short_id[2]["tls"]["reality"]["short_id"] = json!("abc");
+        assert!(admit_home_tunnel_outbounds(&odd_short_id, true).is_err());
+
+        // Unhyphenated 32-hex cloud UUID aliasing h: UUID is forbidden.
+        let mut unhyphenated_cloud = valid.clone();
+        unhyphenated_cloud[0]["uuid"] = json!("bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb");
+        assert!(admit_home_tunnel_outbounds(&unhyphenated_cloud, true).is_err());
+
+        let mut missing_reality = valid.clone();
+        missing_reality[0]["tls"].as_object_mut().unwrap().remove("reality");
+        missing_reality[2]["tls"].as_object_mut().unwrap().remove("reality");
+        assert!(admit_home_tunnel_outbounds(&missing_reality, true).is_err());
+
+        let mut empty_pk = valid.clone();
+        empty_pk[0]["tls"]["reality"]["public_key"] = json!("");
+        empty_pk[2]["tls"]["reality"]["public_key"] = json!("");
+        assert!(admit_home_tunnel_outbounds(&empty_pk, true).is_err());
+
+        let mut disabled_utls = valid.clone();
+        disabled_utls[0]["tls"]["utls"]["enabled"] = json!(false);
+        disabled_utls[2]["tls"]["utls"]["enabled"] = json!(false);
+        assert!(admit_home_tunnel_outbounds(&disabled_utls, true).is_err());
+
+        // Lone non-selector outbound named Tono-Home-Residential is forbidden even with require_present = false.
+        let rogue_home = vec![
+            valid[0].clone(),
+            valid[1].clone(),
+            json!({
+                "type": "vless",
+                "tag": HOME_TUNNEL_SELECTOR,
+                "server": "198.51.100.1",
+                "server_port": 443,
+                "uuid": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+                "network": "tcp",
+                "tls": valid_tls
+            }),
+        ];
+        assert!(admit_home_tunnel_outbounds(&rogue_home, false).is_err());
+
+        // Legacy socks outbound named Tono-Home-Residential still passes when require_present = false.
+        let legacy_socks = vec![
+            valid[0].clone(),
+            valid[1].clone(),
+            json!({
+                "type": "socks",
+                "tag": HOME_TUNNEL_SELECTOR,
+                "server": "home.example",
+                "server_port": 1080,
+                "version": "5",
+                "username": "u",
+                "password": "p",
+                "network": "tcp",
+                "detour": "Tono-Exit"
+            }),
+        ];
+        assert_eq!(admit_home_tunnel_outbounds(&legacy_socks, false), Ok(false));
+        assert!(admit_home_tunnel_outbounds(&legacy_socks, true).is_err());
+
+        // detour on Tono-Home-* outbound is forbidden.
+        let mut with_detour = valid.clone();
+        with_detour[2]["detour"] = json!("Tono-Exit");
+        assert!(admit_home_tunnel_outbounds(&with_detour, true).is_err());
+
+        // Non-TCP network is forbidden.
+        let mut bad_net = valid.clone();
+        bad_net[2]["network"] = json!("ws");
+        assert!(admit_home_tunnel_outbounds(&bad_net, true).is_err());
+
+        // hy2 base or unlisted base is forbidden.
+        let mut hy2_base = valid.clone();
+        hy2_base[2]["tag"] = json!("Tono-Home-Exit One · hy2");
+        hy2_base[3]["outbounds"] = json!(["Tono-Home-Exit One · hy2"]);
+        hy2_base[3]["default"] = json!("Tono-Home-Exit One · hy2");
+        assert!(admit_home_tunnel_outbounds(&hy2_base, true).is_err());
+
+        // Extra key or disabled interrupt_exist_connections on selector is forbidden.
+        let mut bad_sel = valid.clone();
+        bad_sel[3]["interrupt_exist_connections"] = json!(false);
+        assert!(admit_home_tunnel_outbounds(&bad_sel, true).is_err());
+        let mut extra_key_sel = valid.clone();
+        extra_key_sel[3]["extra"] = json!(true);
+        assert!(admit_home_tunnel_outbounds(&extra_key_sel, true).is_err());
+
+        // Tono-Home-* inside Tono-Exit selector is forbidden.
+        let mut polluted_exit = valid;
+        polluted_exit[1]["outbounds"] = json!(["Exit One", "Tono-Home-Exit One"]);
+        assert!(admit_home_tunnel_outbounds(&polluted_exit, true).is_err());
     }
 }

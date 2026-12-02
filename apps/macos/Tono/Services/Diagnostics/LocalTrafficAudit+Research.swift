@@ -468,8 +468,13 @@ nonisolated extension LocalTrafficAudit {
         // Mihomo's connections API orders chains terminal-first (matching the
         // native Windows consumer and retained API fixtures). A selector with
         // the same name later in the chain is not proof of the actual egress.
-        if let terminal = residentialContext?.admittedTerminal?.uppercased(),
-           upperRouteValues.first == terminal {
+        if let terminal = residentialContext?.admittedTerminal,
+           let firstRoute = connection.chains.first,
+           LocalTrafficAudit.matchesAdmittedResidentialTerminal(
+               firstRoute,
+               admitted: terminal,
+               caseInsensitive: true
+           ) {
             return "RESIDENTIAL"
         }
         if upperRouteValues.contains("DIRECT")

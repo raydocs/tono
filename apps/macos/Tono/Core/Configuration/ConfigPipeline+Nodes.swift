@@ -63,6 +63,89 @@ nonisolated extension ConfigPipeline {
         )
     }
 
+    /// Validate `homeTunnel` without ever logging `clientUuid`. Returns `nil` when absent
+    /// or malformed so callers can reject any declared but unusable home directive fail-closed.
+    static func validatedHomeTunnel(
+        _ tunnel: TonoExitCatalogHomeTunnel?,
+        nodes: [ProxyNode]
+    ) -> TonoExitCatalogHomeTunnel? {
+        guard let tunnel else { return nil }
+        let id = tunnel.homeExitId
+        guard !id.isEmpty, id.utf8.count <= 128,
+              !id.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
+        let uuid = tunnel.clientUuid
+        let uuidBytes = Array(uuid.utf8)
+        guard uuidBytes.count == 36,
+              uuidBytes[8] == 0x2D, uuidBytes[13] == 0x2D,
+              uuidBytes[18] == 0x2D, uuidBytes[23] == 0x2D,
+              UUID(uuidString: uuid) != nil else {
+            return nil
+        }
+        let cloudVlessUUIDs = Set(
+            nodes.filter { $0.type == .vless }.compactMap { $0.uuid?.lowercased() }
+        )
+        guard !cloudVlessUUIDs.contains(uuid.lowercased()) else { return nil }
+        guard !tunnel.exitBaseNames.isEmpty else { return nil }
+        var uniqueBases: [String] = []
+        var seen: Set<[UInt8]> = []
+        var seenOutboundNames: Set<[UInt8]> = []
+        for base in tunnel.exitBaseNames {
+            guard !base.isEmpty, base.count <= 200,
+                  "\(homeTunnelOutboundPrefix)\(base)" != homeResidentialProxyName,
+                  !base.unicodeScalars.contains(where: {
+                      $0.value < 0x20 || $0.value == 0x7F || $0.value == 0x2C
+                  }),
+                  let exitNode = nodes.first(where: {
+                      $0.type == .vless && $0.catalogWireName.utf8.elementsEqual(base.utf8)
+                  }),
+                  "\(homeTunnelOutboundPrefix)\(exitNode.name)" != homeResidentialProxyName,
+                  exitNode.uuid?.lowercased() != uuid.lowercased() else {
+                return nil
+            }
+            if seen.insert(Array(base.utf8)).inserted {
+                guard seenOutboundNames.insert(Array(exitNode.name.utf8)).inserted else {
+                    return nil
+                }
+                uniqueBases.append(base)
+            }
+        }
+        return TonoExitCatalogHomeTunnel(
+            homeExitId: id,
+            clientUuid: uuid,
+            exitBaseNames: uniqueBases
+        )
+    }
+
+    static func selectedHomeTunnelExit(
+        selectedNodeName: String,
+        tunnel: TonoExitCatalogHomeTunnel,
+        nodes: [ProxyNode]
+    ) -> ProxyNode? {
+        let selectedBase = ProxyNode.catalogBaseName(for: selectedNodeName)
+        let selectedBaseClean = ProxyNode.catalogBaseName(
+            for: ConfigParser.extractFlag(from: selectedNodeName).cleanName
+        )
+        var firstVless: ProxyNode?
+        for base in tunnel.exitBaseNames {
+            guard let candidate = nodes.first(where: {
+                $0.type == .vless && $0.catalogWireName.utf8.elementsEqual(base.utf8)
+            }) else {
+                continue
+            }
+            if candidate.catalogWireName.utf8.elementsEqual(selectedBase.utf8)
+                || candidate.name.utf8.elementsEqual(selectedBase.utf8)
+                || candidate.name.utf8.elementsEqual(selectedBaseClean.utf8) {
+                return candidate
+            }
+            if firstVless == nil {
+                firstVless = candidate
+            }
+        }
+        return firstVless
+    }
+
     /// Admission before a catalog may replace the verified cache. A default
     /// selector is a hint; a declared residential identity is a requirement.
     static func validateRequiredResidentialRouting(
@@ -70,7 +153,14 @@ nonisolated extension ConfigPipeline {
         nodes: [ProxyNode]
     ) throws {
         guard let routing else { return }
-        if let upstream = routing.homeSocks5 {
+        if let tunnel = routing.homeTunnel {
+            guard validatedHomeTunnel(tunnel, nodes: nodes) != nil else {
+                throw TonoInjectionError.unsafeOverlay
+            }
+            if let upstream = routing.homeSocks5, validatedHomeSocks5(upstream) == nil {
+                throw TonoInjectionError.unsafeOverlay
+            }
+        } else if let upstream = routing.homeSocks5 {
             guard validatedHomeSocks5(upstream) != nil else {
                 throw TonoInjectionError.unsafeOverlay
             }
@@ -102,7 +192,8 @@ nonisolated extension ConfigPipeline {
         overlay: OverlayConfig,
         validatedOwnedNodes nodes: [ProxyNode]
     ) -> String? {
-        if validatedHomeSocks5(overlay.claudeHomeSocks5) != nil {
+        if validatedHomeTunnel(overlay.claudeHomeTunnel, nodes: nodes) != nil
+            || validatedHomeSocks5(overlay.claudeHomeSocks5) != nil {
             return homeResidentialProxyName
         }
         return overlay.claudeHomeNodeName
@@ -139,7 +230,8 @@ nonisolated extension ConfigPipeline {
         var result: [ProxyNode] = []
         for node in nodes {
             let validated = try validatedOwnedNode(node)
-            guard !validated.name.hasPrefix(managedDirectFallbackGroupPrefix) else {
+            guard !validated.name.hasPrefix(managedDirectFallbackGroupPrefix),
+                  !validated.name.hasPrefix(homeTunnelOutboundPrefix) else {
                 throw TonoInjectionError.duplicateNode(validated.name)
             }
             guard names.insert(validated.name).inserted else {

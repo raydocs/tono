@@ -306,6 +306,14 @@ describe('Activity connection presentation', () => {
       ).route,
     ).toBe('home')
     expect(
+      toActivityRow(
+        connection('node-home', {
+          chains: ['Tono-Home-Los Angeles · Mesa', 'Tono-Home-Residential'],
+        }),
+        ['Los Angeles · Mesa'],
+      ).observedRoute,
+    ).toBe('home')
+    expect(
       classifyActivityRoute(
         connection('node', {
           chains: ['Home Residential', 'Tono-Claude-Home'],

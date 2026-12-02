@@ -14,7 +14,7 @@ use crate::tono::{
 use super::{
     Attempt, BoxedTask, attempt_for_generation, fail_connect, seed_autostart_after_connect,
 };
-use super::controller::{controller_client, controller_url, fetch_connections, select_exit_group};
+use super::controller::{controller_client, controller_url, fetch_connections, select_exit_group, select_proxy_group};
 use super::endpoints::{proxy_endpoints_for, unique_proxy_endpoints};
 use super::probes::verify_tun_data_plane;
 use super::reconnect::schedule_reconnect_for_generation;
@@ -24,88 +24,146 @@ use super::reconnect::schedule_reconnect_for_generation;
 /// Strict mode keeps blocking; both wait for a surviving node (no auto-reconnect).
 pub async fn selected_node_vanished(state: Arc<TonoState>, app: AppHandle, expected_generation: u64) {
     // Own the writer in the detached worker so fail-open can transfer it to release.
-    let result = tokio::spawn(
-        async move {
-            let mut guard = Some(state.begin_privileged_release().await);
-            let releases = vanished_exit_releases(state.lock().await.session_mode.is_three_tier());
-            let generation = {
-                let mut inner = state.lock().await;
-                let active = inner.fsm.status().is_connected || inner.fsm.status().is_connecting;
-                // A queued catalog decision cannot adopt a replacement runtime or undo
-                // a newer user selection. Idle shrink must not stomp a releaser's intent.
-                if inner.connect_generation != expected_generation || !inner.catalog_requires_choice || !active {
-                    return false;
-                }
-                // A non-strict catalog teardown also releases any late connection commit.
-                inner.invalidate_connection(releases);
-                // Withdraw Connected before IPC so a new choice cannot hot-switch a
-                // runtime being stopped. A retry must enter normal guarded startup.
-                if inner.fsm.status().is_connected {
-                    inner.fsm.tunnel_died();
-                } else {
-                    // Keep the armed latch for an unverified attempt; connect_failed
-                    // could clear it while the Service still blocks traffic.
-                    inner.fsm.initial_release_failed();
-                }
-                commands::emit_status(&app, &commands::status_of(&inner));
-                // R2-F2: a strict hold or failed release can idle in Protected Offline;
-                // keep its Service-truth poll until release is proved.
-                super::monitor::ensure_protection_resync_locked(&mut inner, || {
-                    super::monitor::spawn_protection_resync(&state, &app)
-                });
-                inner.connect_generation
-            };
-            if releases {
-                logging!(warn, Type::Service, "Tono: 选中节点从新目录中消失，释放非严格保护并等待选择");
-                // Transfer the writer; reacquiring it here would deadlock the normal release.
-                if let Err(error) = release_after_catalog_vanish(guard.take(), |guard, apply_narrow| {
-                    let state = &state;
-                    let app = &app;
-                    async move {
-                        if apply_narrow {
-                            super::disconnect::release_explicit_applying_narrow_with_guard(state, app, guard).await
-                        } else {
-                            super::disconnect::release_explicit_with_guard(state, app, guard).await
-                        }
+    let result = tokio::spawn(async move {
+        let resync_state = Arc::clone(&state);
+        let resync_app = app.clone();
+        let emit_app = app.clone();
+        let release_state = Arc::clone(&state);
+        let release_app = app.clone();
+        selected_node_vanished_with(
+            state,
+            expected_generation,
+            || super::monitor::spawn_protection_resync(&resync_state, &resync_app),
+            move |status| commands::emit_status(&emit_app, &status),
+            move |guard, apply_narrow| {
+                let state = Arc::clone(&release_state);
+                let app = release_app.clone();
+                async move {
+                    if apply_narrow {
+                        super::disconnect::release_explicit_applying_narrow_with_guard(&state, &app, guard).await
+                    } else {
+                        super::disconnect::release_explicit_with_guard(&state, &app, guard).await
                     }
-                }).await {
-                    logging!(warn, Type::Service, "Tono: catalog fail-open requires reconciliation: {error}");
                 }
-            } else {
-                logging!(warn, Type::Service, "Tono: 选中节点从新目录中消失，停止核心但保持严格封锁");
-                // Stop(false) restricts WFP under the Service lifecycle lock. Keep exclusive
-                // ownership through bookkeeping even if the account-scoped caller is aborted.
-                if let Err(error) = service::tono_stop_core(false).await {
-                    logging!(warn, Type::Service, "Tono: catalog teardown requires reconciliation: {error:#}");
-                }
-            }
-
-            let mut inner = state.lock().await;
-            // Disconnect may have retired us while waiting for the exclusive guard.
-            // Its FSM state is authoritative, including an armed failed-release state.
-            if inner.connect_generation != generation {
-                return true;
-            }
-            inner.controller_secret = None;
-            inner.controller_port = None;
-            let vanished_node = inner.selected_node.clone();
-            let protection_blocked = inner.fsm.status().is_protection_blocked;
-            commands::emit_status(&app, &commands::status_of(&inner));
-            drop(inner);
-            if let Some(node) = vanished_node {
-                state.audit().log(AuditEvent::SelectionVanished { node });
-            }
-            if protection_blocked {
-                state.audit().log(AuditEvent::ProtectedOffline {
-                    reason: "catalogSelectionVanished",
-                });
-            }
-            true
-        },
-    ).await;
+            },
+            || service::tono_stop_core(false),
+            service::tono_service_status_snapshot,
+            Duration::from_millis(500),
+        )
+        .await
+    })
+    .await;
     if let Err(error) = result {
         logging!(error, Type::Service, "Tono: catalog teardown worker failed; keeping protection: {error}");
     }
+}
+
+async fn selected_node_vanished_with<SpawnResync, EmitStatus, Release, ReleaseFut, Stop, StopFut, Snap, SnapFut>(
+    state: Arc<TonoState>,
+    expected_generation: u64,
+    spawn_resync: SpawnResync,
+    mut emit_status: EmitStatus,
+    release: Release,
+    stop_core: Stop,
+    snapshot: Snap,
+    retry_delay: Duration,
+) -> bool
+where
+    SpawnResync: FnOnce() -> tauri::async_runtime::JoinHandle<()>,
+    EmitStatus: FnMut(commands::TonoStatus),
+    Release: FnOnce(Option<tokio::sync::OwnedRwLockWriteGuard<()>>, bool) -> ReleaseFut,
+    ReleaseFut: std::future::Future<Output = Result<(), String>>,
+    Stop: FnMut() -> StopFut,
+    StopFut: std::future::Future<Output = anyhow::Result<()>>,
+    Snap: FnMut() -> SnapFut,
+    SnapFut: std::future::Future<Output = anyhow::Result<tono_service_protocol::ServiceStatusSnapshot>>,
+{
+    let mut guard = Some(state.begin_privileged_release().await);
+    let releases = vanished_exit_releases(state.lock().await.session_mode.is_three_tier());
+    let (generation, initial_status) = {
+        let mut inner = state.lock().await;
+        let active = inner.fsm.status().is_connected || inner.fsm.status().is_connecting;
+        // A queued catalog decision cannot adopt a replacement runtime or undo
+        // a newer user selection. Idle shrink must not stomp a releaser's intent.
+        if inner.connect_generation != expected_generation || !inner.catalog_requires_choice || !active {
+            return false;
+        }
+        // A non-strict catalog teardown also releases any late connection commit.
+        inner.invalidate_connection(releases);
+        if !releases {
+            inner.pending_core_stop_reconciliation = true;
+        }
+        // Withdraw Connected before IPC so a new choice cannot hot-switch a
+        // runtime being stopped. A retry must enter normal guarded startup.
+        if inner.fsm.status().is_connected {
+            inner.fsm.tunnel_died();
+        } else {
+            // Keep the armed latch for an unverified attempt; connect_failed
+            // could clear it while the Service still blocks traffic.
+            inner.fsm.initial_release_failed();
+        }
+        // R2-F2: a strict hold or failed release can idle in Protected Offline;
+        // keep its Service-truth poll until release is proved.
+        super::monitor::ensure_protection_resync_locked(&mut inner, spawn_resync);
+        let initial_status = releases.then(|| commands::status_of(&inner));
+        (inner.connect_generation, initial_status)
+    };
+    if let Some(status) = initial_status {
+        emit_status(status);
+    }
+    let core_stop_confirmed = if releases {
+        drop(stop_core);
+        drop(snapshot);
+        logging!(warn, Type::Service, "Tono: 选中节点从新目录中消失，释放非严格保护并等待选择");
+        // Transfer the writer; reacquiring it here would deadlock the normal release.
+        if let Err(error) = release_after_catalog_vanish(guard.take(), release).await {
+            logging!(warn, Type::Service, "Tono: catalog fail-open requires reconciliation: {error}");
+        }
+        true
+    } else {
+        drop(release);
+        logging!(warn, Type::Service, "Tono: 选中节点从新目录中消失，停止核心但保持严格封锁");
+        // Stop(false) restricts WFP under the Service lifecycle lock. Reconcile
+        // Core stop with a retry/snapshot check and retain pending reconciliation
+        // for the protection resync loop if confirmation fails.
+        reconcile_three_tier_core_stop_with(
+            &state,
+            generation,
+            stop_core,
+            snapshot,
+            retry_delay,
+        )
+        .await
+    };
+
+    let (vanished_node, final_status, log_protected_offline) = {
+        let mut inner = state.lock().await;
+        // Disconnect may have retired us while waiting for the exclusive guard.
+        // Its FSM state is authoritative, including an armed failed-release state.
+        if inner.connect_generation != generation {
+            return true;
+        }
+        inner.controller_secret = None;
+        inner.controller_port = None;
+        let vanished_node = inner.selected_node.clone();
+        let protection_blocked = inner.fsm.status().is_protection_blocked;
+        let core_stop_pending = inner.pending_core_stop_reconciliation;
+        (
+            vanished_node,
+            commands::status_of(&inner),
+            protection_blocked && core_stop_confirmed && !core_stop_pending,
+        )
+    };
+    emit_status(final_status);
+    if let Some(node) = vanished_node {
+        state.audit().log(AuditEvent::SelectionVanished { node });
+    }
+    if log_protected_offline {
+        state.audit().log(AuditEvent::ProtectedOffline {
+            reason: "catalogSelectionVanished",
+        });
+    }
+    true
 }
 
 /// Transfer automatic catalog teardown's writer to the coordinated release.
@@ -204,6 +262,20 @@ pub(super) fn hot_switch_allowed(previous: Option<&ValidatedNode>, next: &Valida
     previous.is_some_and(|previous| previous.is_hysteria2() == next.is_hysteria2())
 }
 
+pub(super) fn hot_switch_requires_cold_for_tun_exclusions(
+    sing_box_core: bool,
+    live_excluded_ips: &std::collections::BTreeSet<String>,
+    new_endpoints: &[tono_service_protocol::ProxyEndpoint],
+) -> bool {
+    if !sing_box_core {
+        return false;
+    }
+    let new_ips: std::collections::BTreeSet<&str> =
+        new_endpoints.iter().map(|endpoint| endpoint.ip.as_str()).collect();
+    live_excluded_ips.len() != new_ips.len()
+        || !live_excluded_ips.iter().all(|ip| new_ips.contains(ip.as_str()))
+}
+
 pub async fn switch_selected_node(
     state: Arc<TonoState>,
     app: AppHandle,
@@ -253,9 +325,11 @@ pub async fn switch_selected_node(
         let secret = inner.controller_secret.clone();
         let port = inner.controller_port;
         let ai_home = inner.session_mode.is_ai_home();
-        (previous, next, routing, nodes, secret, port, ai_home)
+        let sing_box_core = inner.sing_box_core;
+        let live_tun_excluded_ips = inner.live_tun_excluded_ips.clone();
+        (previous, next, routing, nodes, secret, port, ai_home, sing_box_core, live_tun_excluded_ips)
     };
-    let (previous, next, routing, nodes, secret, port, ai_home) = snapshot;
+    let (previous, next, routing, nodes, secret, port, ai_home, sing_box_core, live_tun_excluded_ips) = snapshot;
     // The controller proxy the runtime dials now (` · hy2` for an automatic hop).
     let previous_dial = previous
         .as_ref()
@@ -275,6 +349,38 @@ pub async fn switch_selected_node(
         .map(|node| proxy_endpoints_for(node, &nodes, routing.as_ref()))
         .unwrap_or_default();
     let new_endpoints = proxy_endpoints_for(&next, &nodes, routing.as_ref());
+    if hot_switch_requires_cold_for_tun_exclusions(sing_box_core, &live_tun_excluded_ips, &new_endpoints) {
+        cold_switch_selected_node(state, app, generation, guard).await;
+        return;
+    }
+    let home_tunnel_switch = routing
+        .as_ref()
+        .and_then(|routing| routing.home_tunnel.as_ref())
+        .map(|tunnel| {
+            let old_home = tono_core::select_home_tunnel_exit(&previous_dial, &nodes, tunnel);
+            let new_home = tono_core::select_home_tunnel_exit(&next_name, &nodes, tunnel);
+            (
+                old_home.map(|home| (home.name.clone(), home.server)),
+                new_home.map(|home| (home.name.clone(), home.server)),
+            )
+        });
+    let home_switch_tags = match home_tunnel_switch {
+        Some((Some((old_name, old_ip)), Some((new_name, new_ip)))) if old_name != new_name => {
+            if old_ip != new_ip {
+                cold_switch_selected_node(state, app, generation, guard).await;
+                return;
+            }
+            Some((
+                format!("{}{}", tono_core::HOME_TUNNEL_OUTBOUND_PREFIX, old_name),
+                format!("{}{}", tono_core::HOME_TUNNEL_OUTBOUND_PREFIX, new_name),
+            ))
+        }
+        Some((old_home, new_home)) if old_home != new_home => {
+            cold_switch_selected_node(state, app, generation, guard).await;
+            return;
+        }
+        _ => None,
+    };
     let union = unique_proxy_endpoints([&old_endpoints[..], &new_endpoints[..]].concat());
     if union.is_empty() {
         restore_selected_node(&state, &app, generation, &previous_name).await;
@@ -324,8 +430,37 @@ pub async fn switch_selected_node(
         cold_switch_selected_node(state, app, generation, guard).await;
         return;
     }
+    if let Some((_, new_home_tag)) = &home_switch_tags {
+        if let Err(error) = select_proxy_group(
+            &secret,
+            port,
+            tono_core::config::HOME_SOCKS5_OUTBOUND_NAME,
+            new_home_tag,
+        )
+        .await
+        {
+            logging!(
+                warn,
+                Type::Service,
+                "Tono: home selector switch failed ({error}); falling back to cold switch"
+            );
+            let _ = select_exit_group(&secret, port, &previous_dial).await;
+            let _ = service::tono_replace_proxy_endpoints(&session, old_endpoints).await;
+            cold_switch_selected_node(state, app, generation, guard).await;
+            return;
+        }
+    }
     if state.lock().await.connect_generation != generation {
         let _ = select_exit_group(&secret, port, &previous_dial).await;
+        if let Some((old_home_tag, _)) = &home_switch_tags {
+            let _ = select_proxy_group(
+                &secret,
+                port,
+                tono_core::config::HOME_SOCKS5_OUTBOUND_NAME,
+                old_home_tag,
+            )
+            .await;
+        }
         let _ = service::tono_replace_proxy_endpoints(&session, old_endpoints).await;
         return;
     }
@@ -344,6 +479,16 @@ pub async fn switch_selected_node(
             }
             anyhow::ensure!(state.lock().await.connect_generation == generation, "switch retired");
             select_exit_group(&secret, port, &previous_dial).await.map_err(anyhow::Error::msg)?;
+            if let Some((old_home_tag, _)) = &home_switch_tags {
+                select_proxy_group(
+                    &secret,
+                    port,
+                    tono_core::config::HOME_SOCKS5_OUTBOUND_NAME,
+                    old_home_tag,
+                )
+                .await
+                .map_err(anyhow::Error::msg)?;
+            }
             verify_tun_data_plane().await.map_err(anyhow::Error::msg)?;
             anyhow::ensure!(state.lock().await.connect_generation == generation, "switch retired");
             service::tono_replace_proxy_endpoints(&session, old_endpoints.clone()).await?;
@@ -359,6 +504,9 @@ pub async fn switch_selected_node(
     }
 
     close_connections_bound_to(&state, generation, &previous_dial).await;
+    if let Some((old_home_tag, _)) = &home_switch_tags {
+        close_connections_bound_to(&state, generation, old_home_tag).await;
+    }
     if state.lock().await.connect_generation != generation {
         return;
     }
@@ -437,9 +585,189 @@ pub(super) async fn cold_switch_selected_node(
     }
 }
 
+pub(super) const STRICT_ROUTING_CHANGED_ERROR: &str =
+    "TONO_STRICT_ROUTING_CHANGED: Your routing configuration changed. Strict mode is still blocking traffic. Click Restore internet before reconnecting.";
+
+pub(super) fn prepare_three_tier_routing_change_teardown(
+    inner: &mut crate::tono::state::TonoInner,
+    generation: u64,
+) -> Option<u64> {
+    if inner.connect_generation != generation
+        || !inner.session_mode.is_three_tier()
+        || !inner.fsm.status().is_connected
+        || inner.fsm.status().is_connecting
+        || inner.fsm.status().is_disconnecting
+    {
+        return None;
+    }
+    inner.invalidate_connection(false);
+    inner.pending_core_stop_reconciliation = true;
+    let _ = inner.fsm.tunnel_died();
+    inner.controller_secret = None;
+    inner.controller_port = None;
+    inner.connect_error = Some(STRICT_ROUTING_CHANGED_ERROR.to_string());
+    inner.connect_error_at_ms = Some(commands::epoch_millis());
+    Some(inner.connect_generation)
+}
+
+/// Ensure the stale Strict Three-Tier Core is stopped before declaring teardown
+/// settled. Retries once on transient IPC error and checks Service snapshots to
+/// see whether the Core already exited; if stop remains unproven, clears stale
+/// live WFP evidence and keeps `pending_core_stop_reconciliation = true` so
+/// `protection_resync_loop` keeps retrying while WFP remains armed.
+pub(super) async fn reconcile_three_tier_core_stop_with<Stop, StopFut, Snap, SnapFut>(
+    state: &Arc<TonoState>,
+    teardown_generation: u64,
+    mut stop_core: Stop,
+    mut snapshot: Snap,
+    retry_delay: Duration,
+) -> bool
+where
+    Stop: FnMut() -> StopFut,
+    StopFut: std::future::Future<Output = anyhow::Result<()>>,
+    Snap: FnMut() -> SnapFut,
+    SnapFut: std::future::Future<Output = anyhow::Result<tono_service_protocol::ServiceStatusSnapshot>>,
+{
+    for attempt in 1..=2 {
+        match stop_core().await {
+            Ok(()) => {
+                let post_stop_kill_switch = snapshot().await.ok().and_then(|snap| snap.kill_switch);
+                let mut inner = state.lock().await;
+                if inner.connect_generation == teardown_generation {
+                    inner.pending_core_stop_reconciliation = false;
+                    if let Some(kill_switch) = post_stop_kill_switch {
+                        commands::quit::apply_service_kill_switch(&mut inner, Some(kill_switch));
+                    }
+                }
+                return true;
+            }
+            Err(error) => {
+                logging!(
+                    warn,
+                    Type::Service,
+                    "Tono: 严格模式停止旧核心失败（尝试 {attempt}/2）: {error:#}"
+                );
+                if let Ok(snap) = snapshot().await
+                    && super::monitor::snapshot_proves_core_stopped(&snap)
+                {
+                    let mut inner = state.lock().await;
+                    if inner.connect_generation == teardown_generation {
+                        inner.pending_core_stop_reconciliation = false;
+                        if let Some(kill_switch) = snap.kill_switch {
+                            commands::quit::apply_service_kill_switch(&mut inner, Some(kill_switch));
+                        }
+                    }
+                    logging!(
+                        info,
+                        Type::Service,
+                        "Tono: 停止响应异常但 Service 状态已证明严格模式旧核心已停止"
+                    );
+                    return true;
+                }
+            }
+        }
+        if attempt == 1 {
+            if !retry_delay.is_zero() {
+                tokio::time::sleep(retry_delay).await;
+            }
+            if state.lock().await.connect_generation != teardown_generation {
+                return false;
+            }
+        }
+    }
+    let mut inner = state.lock().await;
+    if inner.connect_generation == teardown_generation {
+        inner.kill_switch = None;
+    }
+    logging!(
+        warn,
+        Type::Service,
+        "Tono: 严格模式旧核心停止未确认，保持严格封锁并交由保护同步循环继续重试停止"
+    );
+    false
+}
+
+async fn teardown_three_tier_for_catalog_routing_change_with<SpawnResync, EmitStatus, Stop, StopFut, Snap, SnapFut>(
+    state: &Arc<TonoState>,
+    generation: u64,
+    spawn_resync: SpawnResync,
+    mut emit_status: EmitStatus,
+    stop_core: Stop,
+    snapshot: Snap,
+    retry_delay: Duration,
+) -> bool
+where
+    SpawnResync: FnOnce() -> tauri::async_runtime::JoinHandle<()>,
+    EmitStatus: FnMut(commands::TonoStatus),
+    Stop: FnMut() -> StopFut,
+    StopFut: std::future::Future<Output = anyhow::Result<()>>,
+    Snap: FnMut() -> SnapFut,
+    SnapFut: std::future::Future<Output = anyhow::Result<tono_service_protocol::ServiceStatusSnapshot>>,
+{
+    let teardown_generation = {
+        let mut inner = state.lock().await;
+        let Some(teardown_generation) =
+            prepare_three_tier_routing_change_teardown(&mut inner, generation)
+        else {
+            return false;
+        };
+        super::monitor::ensure_protection_resync_locked(&mut inner, spawn_resync);
+        teardown_generation
+    };
+    logging!(
+        warn,
+        Type::Service,
+        "Tono: 严格模式目录路由已变更，停止旧核心并保持严格封锁等待恢复正常网络后重连"
+    );
+    let core_stop_confirmed = reconcile_three_tier_core_stop_with(
+        state,
+        teardown_generation,
+        stop_core,
+        snapshot,
+        retry_delay,
+    )
+    .await;
+    let (status, log_protected_offline) = {
+        let inner = state.lock().await;
+        if inner.connect_generation != teardown_generation {
+            return true;
+        }
+        let protection_blocked = inner.fsm.status().is_protection_blocked;
+        let core_stop_pending = inner.pending_core_stop_reconciliation;
+        (
+            commands::status_of(&inner),
+            protection_blocked && core_stop_confirmed && !core_stop_pending,
+        )
+    };
+    emit_status(status);
+    if log_protected_offline {
+        state.audit().log(AuditEvent::ProtectedOffline {
+            reason: "catalogRoutingChanged",
+        });
+    }
+    true
+}
+
 /// Called by the detached catalog owner while it retains selection/policy ownership.
 pub(crate) async fn rebuild_for_catalog_routing_change(state: Arc<TonoState>, app: AppHandle, generation: u64) {
     let guard = state.begin_privileged_release().await;
+    let is_three_tier = state.lock().await.session_mode.is_three_tier();
+    if is_three_tier {
+        let resync_state = Arc::clone(&state);
+        let resync_app = app.clone();
+        let _ = teardown_three_tier_for_catalog_routing_change_with(
+            &state,
+            generation,
+            || super::monitor::spawn_protection_resync(&resync_state, &resync_app),
+            |status| commands::emit_status(&app, &status),
+            || service::tono_stop_core(false),
+            service::tono_service_status_snapshot,
+            Duration::from_millis(500),
+        )
+        .await;
+        drop(guard);
+        return;
+    }
     {
         let inner = state.lock().await;
         // A queued catalog update must not tear down a replacement or an in-flight connect.
@@ -657,5 +985,421 @@ mod convergence_tests {
         assert!(!fsm.status().is_connected);
         assert!(fsm.status().is_protection_blocked);
         assert!(fsm.session_verified(), "retain the protected reconnect eligibility");
+    }
+
+    #[tokio::test]
+    async fn three_tier_routing_change_teardown_stops_connected_session_with_protection_held() {
+        use super::{STRICT_ROUTING_CHANGED_ERROR, prepare_three_tier_routing_change_teardown};
+        use crate::tono::state::DesktopSessionMode;
+
+        let state = crate::tono::state::TonoState::for_test();
+        let mut inner = state.lock().await;
+        inner.session_mode = DesktopSessionMode::ThreeTier;
+        inner.fsm.begin_connect();
+        inner.fsm.mark_kill_switch_armed();
+        inner.fsm.mark_session_verified();
+        inner.fsm.connect_succeeded().unwrap();
+        inner.controller_secret = Some("secret".into());
+        inner.controller_port = Some(9097);
+        let generation = inner.connect_generation;
+
+        // Wrong generation is ignored.
+        assert_eq!(prepare_three_tier_routing_change_teardown(&mut inner, generation + 1), None);
+
+        let teardown_gen = prepare_three_tier_routing_change_teardown(&mut inner, generation)
+            .expect("matching Three-Tier connected session must tear down");
+        assert_eq!(teardown_gen, inner.connect_generation);
+        assert_ne!(teardown_gen, generation);
+        assert!(!inner.fsm.status().is_connected);
+        assert!(inner.fsm.status().is_protection_blocked);
+        assert!(inner.pending_core_stop_reconciliation);
+        assert_eq!(inner.controller_secret, None);
+        assert_eq!(inner.controller_port, None);
+        assert_eq!(
+            inner.connect_error.as_deref(),
+            Some(STRICT_ROUTING_CHANGED_ERROR)
+        );
+        assert!(inner.connect_error_at_ms.is_some());
+
+        // Non-Three-Tier session is ignored by the strict-only teardown helper.
+        inner.session_mode = DesktopSessionMode::Stable;
+        let stable_gen = inner.connect_generation;
+        assert_eq!(prepare_three_tier_routing_change_teardown(&mut inner, stable_gen), None);
+    }
+
+    fn stopped_snapshot_for_switch_test() -> tono_service_protocol::ServiceStatusSnapshot {
+        tono_service_protocol::ServiceStatusSnapshot {
+            snapshot_generation: 1,
+            active_operation: None,
+            is_active: false,
+            active_generation: None,
+            service_state: tono_service_protocol::ServiceLifecycleState::Running,
+            core_pid: None,
+            core_generation: 0,
+            core_started_at: None,
+            last_core_exit_reason: None,
+            restart_count: 0,
+            last_recovery_at: None,
+            desired_core_should_be_running: false,
+            desired_generation: 0,
+            desired_updated_at: 0,
+            desired_state_unknown: false,
+            macos_kill_switch_wanted: false,
+            macos_kill_switch_live: false,
+            macos_kill_switch_mode: Default::default(),
+            kill_switch: None,
+            network_events: Default::default(),
+            update_attempt_pending: None,
+            release_generation: None,
+            kill_switch_held_by_another_user: false,
+            ai_hold_retained: None,
+        }
+    }
+
+    fn test_kill_switch(
+        mode: tono_service_protocol::KillSwitchStatusMode,
+        tunnel_permit_rendered: bool,
+    ) -> tono_service_protocol::KillSwitchStatus {
+        tono_service_protocol::KillSwitchStatus {
+            wanted: true,
+            verified: true,
+            live: true,
+            mode,
+            tunnel_permit_rendered,
+            endpoints: Vec::new(),
+            direct_endpoint_digest: String::new(),
+            last_error: None,
+            reconnect_after_release: false,
+            ai_home_scoped: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn three_tier_core_stop_reconciliation_retries_and_tracks_pending_state() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+        use super::{prepare_three_tier_routing_change_teardown, reconcile_three_tier_core_stop_with};
+        use crate::tono::state::DesktopSessionMode;
+
+        // 1) Succeeds on first stop call and clears reconciliation flag.
+        let state = Arc::new(crate::tono::state::TonoState::for_test());
+        let teardown_gen = {
+            let mut inner = state.lock().await;
+            inner.session_mode = DesktopSessionMode::ThreeTier;
+            inner.fsm.begin_connect();
+            inner.fsm.mark_kill_switch_armed();
+            inner.fsm.mark_session_verified();
+            inner.fsm.connect_succeeded().unwrap();
+            let initial_gen = inner.connect_generation;
+            prepare_three_tier_routing_change_teardown(&mut inner, initial_gen).unwrap()
+        };
+        let calls = AtomicUsize::new(0);
+        let settled = reconcile_three_tier_core_stop_with(
+            &state,
+            teardown_gen,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            || async { anyhow::bail!("unused") },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(settled);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!state.lock().await.pending_core_stop_reconciliation);
+
+        // 2) Stop error + snapshot proving Core stopped settles immediately without retry.
+        state.lock().await.pending_core_stop_reconciliation = true;
+        let stop_calls = AtomicUsize::new(0);
+        let settled = reconcile_three_tier_core_stop_with(
+            &state,
+            teardown_gen,
+            || {
+                stop_calls.fetch_add(1, Ordering::SeqCst);
+                async { anyhow::bail!("reply lost") }
+            },
+            || async { Ok(stopped_snapshot_for_switch_test()) },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(settled);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        assert!(!state.lock().await.pending_core_stop_reconciliation);
+
+        // 3) First stop fails with active Core, second attempt succeeds.
+        state.lock().await.pending_core_stop_reconciliation = true;
+        let stop_calls = AtomicUsize::new(0);
+        let settled = reconcile_three_tier_core_stop_with(
+            &state,
+            teardown_gen,
+            || {
+                let n = stop_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        anyhow::bail!("transient ipc error")
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            || async {
+                let mut active = stopped_snapshot_for_switch_test();
+                active.is_active = true;
+                active.core_pid = Some(999);
+                Ok(active)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(settled);
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 2);
+        assert!(!state.lock().await.pending_core_stop_reconciliation);
+
+        // 4) Persistent failure with active Core keeps pending_core_stop_reconciliation = true
+        // and clears stale live kill_switch evidence.
+        {
+            let mut inner = state.lock().await;
+            inner.pending_core_stop_reconciliation = true;
+            inner.kill_switch = Some(test_kill_switch(
+                tono_service_protocol::KillSwitchStatusMode::Locked,
+                true,
+            ));
+        }
+        let settled = reconcile_three_tier_core_stop_with(
+            &state,
+            teardown_gen,
+            || async { anyhow::bail!("ipc down") },
+            || async {
+                let mut active = stopped_snapshot_for_switch_test();
+                active.is_active = true;
+                active.core_pid = Some(999);
+                Ok(active)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(!settled);
+        let inner = state.lock().await;
+        assert!(inner.pending_core_stop_reconciliation);
+        assert!(inner.kill_switch.is_none());
+    }
+
+    #[tokio::test]
+    async fn strict_selected_node_vanished_publishes_unconfirmed_until_core_stop_confirmed() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+        use tono_service_protocol::KillSwitchStatusMode;
+        use super::selected_node_vanished_with;
+        use crate::tono::state::DesktopSessionMode;
+
+        // Subcase A: stop fails twice and snapshot still shows active Core ->
+        // emits once with kill_switch = None (protectionUnknown), keeps resync pending.
+        let state = Arc::new(crate::tono::state::TonoState::for_test());
+        let expected_generation = {
+            let mut inner = state.lock().await;
+            inner.session_mode = DesktopSessionMode::ThreeTier;
+            inner.catalog_requires_choice = true;
+            inner.selected_node = Some("Los Angeles · Mesa".into());
+            inner.fsm.begin_connect();
+            inner.fsm.mark_kill_switch_armed();
+            inner.fsm.mark_session_verified();
+            inner.fsm.connect_succeeded().unwrap();
+            inner.kill_switch = Some(test_kill_switch(KillSwitchStatusMode::Locked, true));
+            inner.connect_generation
+        };
+        let mut emitted = Vec::new();
+        let resync_spawns = AtomicUsize::new(0);
+        let ran = selected_node_vanished_with(
+            Arc::clone(&state),
+            expected_generation,
+            || {
+                resync_spawns.fetch_add(1, Ordering::SeqCst);
+                tauri::async_runtime::spawn(std::future::pending::<()>())
+            },
+            |status| emitted.push(status),
+            |_guard, _apply_narrow| async {
+                if true {
+                    panic!("strict vanish must not release WFP");
+                } else {
+                    Ok(())
+                }
+            },
+            || async { anyhow::bail!("stop ipc unreachable") },
+            || async {
+                let mut active = stopped_snapshot_for_switch_test();
+                active.is_active = true;
+                active.core_pid = Some(1001);
+                active.kill_switch = Some(test_kill_switch(KillSwitchStatusMode::Locked, true));
+                Ok(active)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(ran);
+        assert_eq!(resync_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].ui_state, "protectedOffline");
+        assert!(emitted[0].protection_blocked);
+        assert!(emitted[0].kill_switch.is_none());
+        {
+            let mut inner = state.lock().await;
+            assert!(inner.pending_core_stop_reconciliation);
+            assert!(inner.kill_switch.is_none());
+            assert!(inner.fsm.status().is_protection_blocked);
+            assert!(!inner.fsm.status().is_connected);
+            inner.tasks.abort_protection_resync();
+        }
+
+        // Subcase B: stop succeeds and post-stop snapshot returns live Blocked proof ->
+        // emits once with Blocked kill_switch and clears pending_core_stop_reconciliation.
+        let state = Arc::new(crate::tono::state::TonoState::for_test());
+        let expected_generation = {
+            let mut inner = state.lock().await;
+            inner.session_mode = DesktopSessionMode::ThreeTier;
+            inner.catalog_requires_choice = true;
+            inner.selected_node = Some("Los Angeles · Mesa".into());
+            inner.fsm.begin_connect();
+            inner.fsm.mark_kill_switch_armed();
+            inner.fsm.mark_session_verified();
+            inner.fsm.connect_succeeded().unwrap();
+            inner.kill_switch = Some(test_kill_switch(KillSwitchStatusMode::Locked, true));
+            inner.connect_generation
+        };
+        let mut emitted = Vec::new();
+        let ran = selected_node_vanished_with(
+            Arc::clone(&state),
+            expected_generation,
+            || tauri::async_runtime::spawn(std::future::pending::<()>()),
+            |status| emitted.push(status),
+            |_guard, _apply_narrow| async {
+                if true {
+                    panic!("strict vanish must not release WFP");
+                } else {
+                    Ok(())
+                }
+            },
+            || async { Ok(()) },
+            || async {
+                let mut stopped = stopped_snapshot_for_switch_test();
+                stopped.kill_switch = Some(test_kill_switch(KillSwitchStatusMode::Blocked, false));
+                Ok(stopped)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(ran);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].ui_state, "protectedOffline");
+        assert!(emitted[0].protection_blocked);
+        assert!(emitted[0].kill_switch.as_ref().is_some_and(|ks| {
+            ks.wanted && ks.live && ks.mode == KillSwitchStatusMode::Blocked
+        }));
+        let mut inner = state.lock().await;
+        assert!(!inner.pending_core_stop_reconciliation);
+        inner.tasks.abort_protection_resync();
+    }
+
+    #[tokio::test]
+    async fn strict_routing_change_teardown_publishes_unconfirmed_until_core_stop_confirmed() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+        use tono_service_protocol::KillSwitchStatusMode;
+        use super::teardown_three_tier_for_catalog_routing_change_with;
+        use crate::tono::state::DesktopSessionMode;
+
+        // Subcase A: persistent stop failure with active Core publishes kill_switch = None.
+        let state = Arc::new(crate::tono::state::TonoState::for_test());
+        let generation = {
+            let mut inner = state.lock().await;
+            inner.session_mode = DesktopSessionMode::ThreeTier;
+            inner.fsm.begin_connect();
+            inner.fsm.mark_kill_switch_armed();
+            inner.fsm.mark_session_verified();
+            inner.fsm.connect_succeeded().unwrap();
+            inner.kill_switch = Some(test_kill_switch(KillSwitchStatusMode::Locked, true));
+            inner.connect_generation
+        };
+        let mut emitted = Vec::new();
+        let resync_spawns = AtomicUsize::new(0);
+        let ran = teardown_three_tier_for_catalog_routing_change_with(
+            &state,
+            generation,
+            || {
+                resync_spawns.fetch_add(1, Ordering::SeqCst);
+                tauri::async_runtime::spawn(std::future::pending::<()>())
+            },
+            |status| emitted.push(status),
+            || async { anyhow::bail!("ipc down") },
+            || async {
+                let mut active = stopped_snapshot_for_switch_test();
+                active.is_active = true;
+                active.core_pid = Some(2002);
+                active.kill_switch = Some(test_kill_switch(KillSwitchStatusMode::Locked, true));
+                Ok(active)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(ran);
+        assert_eq!(resync_spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].ui_state, "protectedOffline");
+        assert!(emitted[0].protection_blocked);
+        assert!(emitted[0].kill_switch.is_none());
+        {
+            let mut inner = state.lock().await;
+            assert!(inner.pending_core_stop_reconciliation);
+            assert!(inner.kill_switch.is_none());
+            inner.tasks.abort_protection_resync();
+        }
+
+        // Subcase B: stop call errors once, snapshot proves Core stopped with Blocked proof ->
+        // publishes Protected Offline immediately and clears reconciliation.
+        let state = Arc::new(crate::tono::state::TonoState::for_test());
+        let generation = {
+            let mut inner = state.lock().await;
+            inner.session_mode = DesktopSessionMode::ThreeTier;
+            inner.fsm.begin_connect();
+            inner.fsm.mark_kill_switch_armed();
+            inner.fsm.mark_session_verified();
+            inner.fsm.connect_succeeded().unwrap();
+            inner.kill_switch = Some(test_kill_switch(KillSwitchStatusMode::Locked, true));
+            inner.connect_generation
+        };
+        let mut emitted = Vec::new();
+        let ran = teardown_three_tier_for_catalog_routing_change_with(
+            &state,
+            generation,
+            || tauri::async_runtime::spawn(std::future::pending::<()>()),
+            |status| emitted.push(status),
+            || async { anyhow::bail!("reply lost") },
+            || async {
+                let mut stopped = stopped_snapshot_for_switch_test();
+                stopped.kill_switch = Some(test_kill_switch(KillSwitchStatusMode::Blocked, false));
+                Ok(stopped)
+            },
+            Duration::ZERO,
+        )
+        .await;
+        assert!(ran);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].ui_state, "protectedOffline");
+        assert!(emitted[0].protection_blocked);
+        assert!(emitted[0].kill_switch.as_ref().is_some_and(|ks| {
+            ks.wanted && ks.live && ks.mode == KillSwitchStatusMode::Blocked
+        }));
+        let mut inner = state.lock().await;
+        assert!(!inner.pending_core_stop_reconciliation);
+        inner.tasks.abort_protection_resync();
     }
 }

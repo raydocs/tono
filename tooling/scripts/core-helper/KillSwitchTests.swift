@@ -145,6 +145,26 @@ extension SocketServer {
                     hy2Runtime["outbounds"] = outbounds
                 }
                 check("direct-proof-rejects-hy2", (try? StrictRuntimeProof(hy2Runtime, generation: 20, digest: digest)) == nil)
+
+                let validTLS: [String: Any] = [
+                    "enabled": true,
+                    "server_name": "www.microsoft.com",
+                    "utls": ["enabled": true, "fingerprint": "chrome"],
+                    "reality": ["enabled": true, "public_key": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08", "short_id": "0123456789abcdef"],
+                ]
+                var tunnelRuntime = folded
+                tunnelRuntime["outbounds"] = [
+                    ["type": "vless", "tag": "Fixture Cloud", "server": "9.9.9.9", "server_port": 8443,
+                     "uuid": "11111111-1111-4111-8111-111111111111", "network": "tcp", "tls": validTLS],
+                    ["type": "vless", "tag": "Tono-Home-Fixture Cloud", "server": "9.9.9.9", "server_port": 8443,
+                     "uuid": "22222222-2222-4222-8222-222222222222", "network": "tcp", "tls": validTLS],
+                    ["type": "selector", "tag": "Tono-Exit", "outbounds": ["Fixture Cloud"], "default": "Fixture Cloud"],
+                    ["type": "selector", "tag": "Tono-Home-Residential", "outbounds": ["Tono-Home-Fixture Cloud"],
+                     "default": "Tono-Home-Fixture Cloud", "interrupt_exist_connections": true],
+                    graph["direct_outbound"] as! [String: Any],
+                ]
+                let tunnelProof = try? StrictRuntimeProof(tunnelRuntime, generation: 20, digest: digest)
+                check("direct-proof-dedup-home-tunnel", tunnelProof?.exits == [.init(address: "9.9.9.9", transport: "tcp", port: 8443)])
             } else {
                 check("direct-proof-valid", false)
             }

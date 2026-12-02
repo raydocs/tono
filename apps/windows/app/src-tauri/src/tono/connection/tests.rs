@@ -1044,6 +1044,46 @@ fn home_proxy_permits_keep_same_address_with_different_protocols() {
 }
 
 #[test]
+fn home_tunnel_permits_deduplicate_same_vless_exit_and_keep_tcp_beside_hy2() {
+    use tono_service_protocol::{ProxyEndpoint, ProxyProtocol};
+    let vless = node();
+    let mut hy2 = hy2_node();
+    hy2.port = vless.port;
+    let routing = tono_core::CatalogRouting {
+        home_tunnel: Some(tono_core::CatalogHomeTunnel {
+            home_exit_id: "exit-us".into(),
+            client_uuid: "11111111-2222-4333-8444-555555555555".into(),
+            exit_base_names: vec![vless.name.clone()],
+        }),
+        ..Default::default()
+    };
+    let nodes = vec![vless.clone(), hy2.clone()];
+    assert_eq!(
+        super::proxy_endpoints_for(&vless, &nodes, Some(&routing)),
+        vec![ProxyEndpoint {
+            ip: "203.0.113.7".into(),
+            port: 8443,
+            protocol: ProxyProtocol::Tcp,
+        }]
+    );
+    assert_eq!(
+        super::proxy_endpoints_for(&hy2, &nodes, Some(&routing)),
+        vec![
+            ProxyEndpoint {
+                ip: "203.0.113.7".into(),
+                port: 8443,
+                protocol: ProxyProtocol::Udp,
+            },
+            ProxyEndpoint {
+                ip: "203.0.113.7".into(),
+                port: 8443,
+                protocol: ProxyProtocol::Tcp,
+            },
+        ]
+    );
+}
+
+#[test]
 fn dns_warnings_do_not_tear_down_a_live_tunnel() {
     // The Service reports these on operations that SUCCEEDED. Judging them unhealthy costs
     // two samples and then a full teardown, so a machine that can never verify its DNS
@@ -2693,6 +2733,7 @@ async fn suffix_only_direct_policy_skips_before_runtime_staging() {
         std::slice::from_ref(&node),
         None,
         None,
+        None,
         generation,
         "fixture-controller-secret",
         9097,
@@ -3242,4 +3283,38 @@ fn signed_policy_allows_arbitrary_non_protected_direct_suffix() {
     assert!(trusted.web_suffix_rules.contains(&("hotpush-fixture.example.net".to_string(), 443)));
     assert!(trusted.web_suffix_rules.contains(&("gov-fixture.example.org".to_string(), 443)));
     assert!(!trusted.web_suffix_rules.iter().any(|(h, _)| h == "claude.ai"));
+}
+
+#[test]
+fn hot_switch_requires_cold_when_sing_box_endpoint_ips_change() {
+    use super::switch::hot_switch_requires_cold_for_tun_exclusions;
+    use tono_service_protocol::{ProxyEndpoint, ProxyProtocol};
+
+    let a = ProxyEndpoint { ip: "198.51.100.1".into(), port: 443, protocol: ProxyProtocol::Tcp };
+    let b = ProxyEndpoint { ip: "198.51.100.2".into(), port: 443, protocol: ProxyProtocol::Tcp };
+    let h = ProxyEndpoint { ip: "203.0.113.9".into(), port: 443, protocol: ProxyProtocol::Tcp };
+    let a_alt_port = ProxyEndpoint { ip: "198.51.100.1".into(), port: 8443, protocol: ProxyProtocol::Tcp };
+
+    let live_a_h: BTreeSet<String> = ["198.51.100.1".into(), "203.0.113.9".into()].into_iter().collect();
+    assert!(hot_switch_requires_cold_for_tun_exclusions(
+        true,
+        &live_a_h,
+        &[b.clone(), h.clone()],
+    ));
+    // Uncaptured/empty live exclusions fail closed to cold switch under sing-box.
+    assert!(hot_switch_requires_cold_for_tun_exclusions(
+        true,
+        &BTreeSet::new(),
+        &[a.clone(), h.clone()],
+    ));
+    assert!(!hot_switch_requires_cold_for_tun_exclusions(
+        true,
+        &live_a_h,
+        &[h.clone(), a_alt_port],
+    ));
+    assert!(!hot_switch_requires_cold_for_tun_exclusions(
+        false,
+        &live_a_h,
+        &[b, h],
+    ));
 }

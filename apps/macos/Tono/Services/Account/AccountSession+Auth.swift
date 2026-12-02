@@ -551,9 +551,14 @@ extension AccountSession {
     /// cache a launch loaded from disk.
     private func recordOfflineGrant(confirming catalog: TonoExitCatalogResponse) async {
         guard let owner = user?.id else { return }
+        guard let routingDigest = try? AppState.verifiedCatalogRoutingToken(
+            routing: catalog.routing,
+            version: catalog.routingDigestVersion,
+            servedDigest: catalog.routingSha256
+        ) else { return }
         let confirmed = InstalledCatalogDigests(
             catalogSha256: catalog.sha256,
-            routingSha256: AppState.catalogRoutingToken(routing: catalog.routing)
+            routingSha256: routingDigest
         )
         guard installedCatalogConsumer() == confirmed else { return }
         await api.recordOfflineGrant(accountId: owner, confirmed: confirmed)

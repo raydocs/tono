@@ -264,7 +264,11 @@ pub(crate) fn classify_protected_route(connection: &SampledConnection, residenti
     else {
         return ProtectedRoute::Unknown;
     };
-    if terminal == residential_target {
+    if terminal == residential_target
+        || (residential_target == config::HOME_SOCKS5_OUTBOUND_NAME
+            && terminal.starts_with(config::HOME_TUNNEL_OUTBOUND_PREFIX)
+            && terminal.len() > config::HOME_TUNNEL_OUTBOUND_PREFIX.len())
+    {
         return ProtectedRoute::Residential;
     }
     if terminal.eq_ignore_ascii_case("DIRECT")
@@ -705,5 +709,28 @@ mod connection_close_tracker_tests {
         assert_eq!(drained[0].bytes_down, 0);
         assert!(drained[0].stalled);
         assert!(drained[0].duration_ms >= 3_000);
+    }
+
+    #[test]
+    fn classify_protected_route_recognizes_home_tunnel_outbound_terminals() {
+        let home_tunnel_conn: SampledConnection = serde_json::from_value(serde_json::json!({
+            "chains": ["Tono-Home-Los Angeles · Mesa", "Tono-Home-Residential"],
+            "rule": "DOMAIN-SUFFIX",
+            "rulePayload": "claude.ai"
+        })).unwrap();
+        assert_eq!(
+            classify_protected_route(&home_tunnel_conn, config::HOME_SOCKS5_OUTBOUND_NAME),
+            ProtectedRoute::Residential
+        );
+
+        let fallback_exit: SampledConnection = serde_json::from_value(serde_json::json!({
+            "chains": ["Tono-Exit"],
+            "rule": "DOMAIN-SUFFIX",
+            "rulePayload": "claude.ai"
+        })).unwrap();
+        assert_eq!(
+            classify_protected_route(&fallback_exit, config::HOME_SOCKS5_OUTBOUND_NAME),
+            ProtectedRoute::Proxied
+        );
     }
 }

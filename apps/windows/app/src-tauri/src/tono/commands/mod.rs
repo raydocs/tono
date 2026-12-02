@@ -314,9 +314,14 @@ pub fn ui_state_key(ui_state: UiState) -> &'static str {
 /// connection and kill-switch change is published through here, before its network call
 /// (H16-O-F7), and the transport reads it before each path it tries.
 pub(crate) fn status_of(inner: &TonoInner) -> TonoStatus {
+    let published_kill_switch = if inner.pending_core_stop_reconciliation {
+        None
+    } else {
+        inner.kill_switch.clone()
+    };
     inner.client.transport().set_control_plane_reach(crate::tono::transport::control_plane_reach_of(
         &inner.fsm,
-        inner.kill_switch.as_ref(),
+        published_kill_switch.as_ref(),
     ));
     let status = inner.fsm.status();
     let stage = status.stage;
@@ -329,7 +334,7 @@ pub(crate) fn status_of(inner: &TonoInner) -> TonoStatus {
         stage_label: stage.map(|stage| stage.label().to_string()),
         selected_server: inner.selected_node.clone(),
         protection_blocked: status.is_protection_blocked,
-        kill_switch: inner.kill_switch.clone(),
+        kill_switch: published_kill_switch,
         resolver_policy_warning: if status.is_connected { inner.resolver_policy_warning.clone() } else { None },
         catalog_revision: (revision >= 0).then_some(revision),
         catalog_requires_choice: inner.catalog_requires_choice,
@@ -350,7 +355,7 @@ pub(crate) fn status_of(inner: &TonoInner) -> TonoStatus {
         tcp_delay_ms: inner.selected_tcp_delay_ms(),
         tcp_delay_at_ms: inner.selected_tcp_delay_at_ms(),
         claude_home_active: if status.is_connected {
-            Some(inner.routing.as_ref().map_or(false, |r| r.home_socks5.is_some() || r.home_proxy.is_some()))
+            Some(inner.routing.as_ref().map_or(false, |r| r.has_residential_home() || r.home_proxy.is_some()))
         } else {
             None
         },
@@ -481,6 +486,41 @@ mod tests {
 
         inner.invalidate_connection(true);
         assert_eq!(super::status_of(&inner).sign_in_recovery, ended.sign_in_recovery);
+    }
+
+    #[tokio::test]
+    async fn status_of_withholds_live_kill_switch_while_core_stop_reconciliation_is_pending() {
+        use tono_service_protocol::{KillSwitchStatus, KillSwitchStatusMode};
+
+        let state = crate::tono::state::TonoState::for_test();
+        let mut inner = state.lock().await;
+        inner.fsm.begin_connect();
+        inner.fsm.mark_kill_switch_armed();
+        inner.fsm.mark_session_verified();
+        inner.fsm.connect_succeeded().unwrap();
+        inner.fsm.tunnel_died();
+        inner.kill_switch = Some(KillSwitchStatus {
+            wanted: true,
+            verified: true,
+            live: true,
+            mode: KillSwitchStatusMode::Locked,
+            tunnel_permit_rendered: true,
+            endpoints: Vec::new(),
+            direct_endpoint_digest: String::new(),
+            last_error: None,
+            reconnect_after_release: false,
+            ai_home_scoped: false,
+        });
+        inner.pending_core_stop_reconciliation = true;
+
+        let pending = super::status_of(&inner);
+        assert_eq!(pending.ui_state, "protectedOffline");
+        assert!(pending.protection_blocked);
+        assert!(pending.kill_switch.is_none());
+
+        inner.pending_core_stop_reconciliation = false;
+        let confirmed = super::status_of(&inner);
+        assert!(confirmed.kill_switch.is_some());
     }
 
     #[test]

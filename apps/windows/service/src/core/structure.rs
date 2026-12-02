@@ -171,6 +171,12 @@ impl ProtocolInfo {
             && self.protocol.revision
                 >= crate::MIN_SERVICE_REVISION_FOR_SING_BOX_DIRECT_TCP_ENDPOINTS
     }
+
+    /// Whether the Service admits node-side residential (`homeTunnel`) VLESS selector outbounds.
+    pub const fn supports_node_home(&self) -> bool {
+        self.protocol.epoch == ProtocolVersion::current().epoch
+            && self.protocol.revision >= crate::MIN_SERVICE_REVISION_FOR_NODE_HOME
+    }
 }
 
 /// The image file name selects the engine. Omitted and unknown names stay mihomo,
@@ -1635,6 +1641,19 @@ mod tests {
         assert!(!info.supports_sing_box_core());
         info.protocol.revision = 18;
         assert!(info.supports_sing_box_core());
+    }
+
+    #[test]
+    fn node_home_requires_revision_twenty_five_and_current_protocol_matches() {
+        assert_eq!(crate::PROTOCOL_REVISION, 25);
+        let mut info = ProtocolInfo::current();
+        assert!(info.supports_node_home());
+        info.protocol.revision = 24;
+        assert!(!info.supports_node_home());
+        info.protocol.revision = 25;
+        assert!(info.supports_node_home());
+        info.protocol.epoch = info.protocol.epoch.saturating_add(1);
+        assert!(!info.supports_node_home());
     }
     /// A `/status` payload whose Windows barrier is armed, verified and live.
     fn snapshot_with_barrier(held_by_another_user: bool) -> ServiceStatusSnapshot {

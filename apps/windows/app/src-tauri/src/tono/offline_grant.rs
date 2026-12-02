@@ -508,7 +508,9 @@ pub(crate) async fn record_server_verified_catalog(
     state: &Arc<TonoState>, auth_generation: u64, response: &tono_core::ExitCatalogResponse,
 ) {
     let catalog_sha256 = response.sha256.clone();
-    let routing_sha256 = tono_core::catalog::routing_digest(response.routing.as_ref());
+    let Ok(routing_sha256) = tono_core::catalog::routing_digest_for_catalog(response) else {
+        return;
+    };
     let (credentials, token) = {
         let inner = state.lock().await;
         if inner.sign_in_generation != auth_generation {
@@ -635,6 +637,7 @@ pub(crate) mod test_support {
             updated_at: None,
             routing: None,
             routing_sha256: None,
+            routing_digest_version: None,
             hy2_auto_switch: false,
         }
     }
@@ -645,7 +648,8 @@ pub(crate) mod test_support {
             account_id: Some("account-a".to_string()),
             token_sha256: token_digest(refresh_token),
             catalog_sha256: catalog.sha256.clone(),
-            routing_sha256: tono_core::catalog::routing_digest(catalog.routing.as_ref()),
+            routing_sha256: tono_core::catalog::routing_digest_for_catalog(catalog)
+                .unwrap_or_else(|_| tono_core::catalog::routing_digest(catalog.routing.as_ref())),
             verified_at: 1_000,
         }
     }
@@ -746,6 +750,37 @@ mod tests {
         let token = inner.credentials.refresh_token().unwrap();
         let admission = inner.offline.admit(token.as_deref(), &inner.catalog_tracker, !inner.nodes.is_empty());
         assert!(matches!(admission, OfflineAdmission::Revoked(_)), "{admission:?}");
+        drop(inner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn offline_grant_verifies_v2_routing_digest_for_home_tunnel_catalog() {
+        let dir = data_dir("v2-routing");
+        let mut catalog = account_catalog(ACCOUNT_A_UUID);
+        let routing = tono_core::CatalogRouting {
+            home_tunnel: Some(tono_core::CatalogHomeTunnel {
+                home_exit_id: "home-v2".into(),
+                client_uuid: "11111111-2222-4333-8444-555555555555".into(),
+                exit_base_names: vec!["US Reality 01".into()],
+            }),
+            ..Default::default()
+        };
+        let digest_v2 = tono_core::routing_digest_v2(Some(&routing)).unwrap();
+        catalog.routing = Some(routing);
+        catalog.routing_digest_version = Some(2);
+        catalog.routing_sha256 = Some(digest_v2);
+        leave_verified_session(&dir, &catalog, "session-v2").await;
+
+        let relaunch = TonoState::for_test_in(dir.clone());
+        let mut inner = relaunch.lock().await;
+        inner.credentials.set_local(CredentialKey::RefreshToken, "session-v2").unwrap();
+        crate::tono::catalog_sync::seed_from_cache(&mut inner);
+        assert_eq!(
+            inner.offline.admit(Some("session-v2"), &inner.catalog_tracker, !inner.nodes.is_empty()),
+            OfflineAdmission::Admitted,
+            "verified v2 routing digest must admit offline"
+        );
         drop(inner);
         let _ = std::fs::remove_dir_all(&dir);
     }

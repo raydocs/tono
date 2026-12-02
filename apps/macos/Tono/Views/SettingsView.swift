@@ -218,7 +218,7 @@ struct SettingsView: View {
 
     /// AI Home routes and passes the LAN whatever the setting says.
     private var aiHomeLANAlwaysOn: Bool {
-        (desktopRoutingMode == "ai-home" && appState.managedCatalogRouting?.homeSocks5 != nil)
+        (desktopRoutingMode == "ai-home" && appState.managedCatalogRouting?.hasResidentialHome == true)
             || (appState.coreRuntime.routingMode == "ai-home"
                 && appState.connectionCoordinator.capturedRoutingMode == "ai-home")
     }

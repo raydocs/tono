@@ -295,6 +295,10 @@ const STABLE_ERROR_KEYS: Array<{ prefix: string; key: string }> = [
     key: 'tono.dashboard.errors.browserDnsPreflight',
   },
   {
+    prefix: 'TONO_STRICT_ROUTING_CHANGED',
+    key: 'tono.dashboard.errors.strictRoutingChanged',
+  },
+  {
     prefix: 'TONO_CONNECT_HY2_IDLE',
     key: 'tono.dashboard.errors.hy2Idle',
   },

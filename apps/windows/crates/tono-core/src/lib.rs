@@ -34,11 +34,13 @@ pub mod update_contract;
 pub mod update_journal;
 
 pub use catalog::{
-    CatalogError, CatalogHomeSocks5, CatalogRouting, CatalogTracker, ExitCatalogResponse,
-    InstallOutcome, sanitize_routing,
+    CatalogError, CatalogHomeSocks5, CatalogHomeTunnel, CatalogRouting, CatalogTracker,
+    ExitCatalogResponse, InstallOutcome, routing_digest_for_catalog, routing_digest_for_version,
+    routing_digest_v2, routing_digest_v2_preimage, sanitize_routing,
 };
 pub use config::{
-    DirectPlan, OwnedRuntime, build_owned_runtime, generate_controller_secret, redact_secret,
+    DirectPlan, HOME_TUNNEL_OUTBOUND_PREFIX, OwnedRuntime, build_owned_runtime,
+    generate_controller_secret, redact_secret, select_home_tunnel_exit,
 };
 pub use connection::{ConnectStage, ConnectionStatus, ReconnectBackoff, UiState};
 pub use credentials::{CredentialKey, CredentialStore};

@@ -117,9 +117,9 @@ async fn attempt_inner(
     if expected_generation.is_some_and(|expected| expected != generation) {
         return Attempt::Stale;
     }
-    let has_home_socks5 = routing
+    let has_residential_home = routing
         .as_ref()
-        .is_some_and(|routing| routing.home_socks5.is_some());
+        .is_some_and(tono_core::CatalogRouting::has_residential_home);
     let saved_mode = if owner.is_some() {
         let preferences = crate::config::Config::preferences().await.data_arc();
         if let Err(error) = preferences.require_available_desktop_routing_mode() {
@@ -127,7 +127,7 @@ async fn attempt_inner(
         }
         Some(crate::tono::state::DesktopSessionMode::resolve_explicit(
             preferences.desktop_routing_mode.as_deref(),
-            has_home_socks5,
+            has_residential_home,
         ))
     } else {
         None
@@ -219,7 +219,7 @@ async fn attempt_inner(
         #[cfg(windows)]
         if routing
             .as_ref()
-            .is_some_and(|routing| routing.home_socks5.is_some() || routing.home_proxy.is_some())
+            .is_some_and(|routing| routing.has_residential_home() || routing.home_proxy.is_some())
         {
             match transaction
                 .wait(

@@ -416,6 +416,9 @@ nonisolated extension ConfigPipeline {
                 nodes.contains(where: { $0.name == selected }) else {
             throw TonoInjectionError.missingSelection
         }
+        guard overlay.claudeHomeTunnel == nil else {
+            throw TonoInjectionError.unsafeOverlay
+        }
         let claudeHomeSocks5 = validatedHomeSocks5(overlay.claudeHomeSocks5)
         let claudeHome = admittedResidentialTerminal(
             overlay: overlay,

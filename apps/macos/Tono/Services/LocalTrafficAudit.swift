@@ -406,6 +406,22 @@ nonisolated final class LocalTrafficAudit: @unchecked Sendable {
         return assistantDirectFirstMember
     }
 
+    /// Matches an observed terminal against the admitted residential terminal,
+    /// recognizing exact `Tono-Home-<Base>` outbounds when the runtime admits
+    /// the `Tono-Home-Residential` selector.
+    static func matchesAdmittedResidentialTerminal(
+        _ observed: String,
+        admitted: String,
+        caseInsensitive: Bool = false
+    ) -> Bool {
+        let lhs = caseInsensitive ? observed.uppercased() : observed
+        let rhs = caseInsensitive ? admitted.uppercased() : admitted
+        if lhs == rhs { return true }
+        return admitted == ConfigPipeline.homeResidentialProxyName
+            && observed.hasPrefix(ConfigPipeline.homeTunnelOutboundPrefix)
+            && observed.count > ConfigPipeline.homeTunnelOutboundPrefix.count
+    }
+
     /// The direct-first group in this route decision that is no longer on its
     /// direct member, if any.
     ///
@@ -428,7 +444,7 @@ nonisolated final class LocalTrafficAudit: @unchecked Sendable {
         let group = String(outbound[outbound.startIndex..<open])
         guard let expected = directFirstMember(for: group) else { return nil }
         let selected = String(outbound[outbound.index(after: open)..<close])
-        return selected == expected ? nil : group
+        return Self.matchesAdmittedResidentialTerminal(selected, admitted: expected) ? nil : group
     }
 
     /// Classify one Mihomo log line's routing decision.
@@ -480,6 +496,7 @@ nonisolated final class LocalTrafficAudit: @unchecked Sendable {
         }
         if selects(ConfigPipeline.claudeHomeGroupName)
             || selects(ConfigPipeline.homeResidentialProxyName)
+            || selects(ConfigPipeline.homeTunnelOutboundPrefix)
             || selects(ConfigPipeline.exitGroupName) {
             return "PROXIED"
         }

@@ -1084,6 +1084,7 @@ export interface TranslationResources {
           serviceNotRunning: string
           serviceTooOld: string
           staleGeneration: string
+          strictRoutingChanged: string
           tunDataPlaneBroken: string
           tunIngressBroken: string
           unclassified: string

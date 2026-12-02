@@ -211,7 +211,13 @@ pub const PROTOCOL_EPOCH: u16 = 2;
 /// Revision 24 extends sing-box DIRECT policy admission and CommitSingBoxDirect to support signed
 /// custom-port TCP endpoints (`tcpEndpoints`) and signed non-DNS-port all-TCP `/32` IPv4 addresses
 /// (`tcpDirectAddresses`, `traffic_policy` v4/v5). MIN_REQUIRED stays 14.
-pub const PROTOCOL_REVISION: u16 = 24;
+/// Revision 25 admits node-side residential (`homeTunnel`) outbounds: `"Tono-Home-Residential"`
+/// `selector` choosing among paired hidden `"Tono-Home-<ExitBase>"` VLESS TCP outbounds (without
+/// `detour`, distinct `h:` UUID, exact host/port/TLS/flow pairing with `"Tono-Exit"` VLESS exits)
+/// across Three-Tier, AI Home, and Stable runtimes. MIN_REQUIRED stays 14.
+pub const PROTOCOL_REVISION: u16 = 25;
+/// First revision that admits node-side residential (`homeTunnel`) VLESS selector outbounds.
+pub const MIN_SERVICE_REVISION_FOR_NODE_HOME: u16 = 25;
 /// Revision that introduced the Service-owned, detached-manifest update transaction.
 pub const MIN_SERVICE_REVISION_FOR_UPDATE_TRANSACTION: u16 = 16;
 /// Revision whose `POST /clash/prepare-start` compares the request's client-snapshotted

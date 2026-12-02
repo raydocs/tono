@@ -170,6 +170,9 @@ fn admit_runtime_impl(text: &str, admission: RuntimeAdmission<'_>) -> Result<(),
         }
     }
     admit_exit_selector(outbounds)?;
+    if !owned_graph {
+        let _ = crate::three_tier::admit_home_tunnel_outbounds(outbounds, false)?;
+    }
 
     if !owned_graph {
         let route = root
@@ -279,13 +282,14 @@ fn admit_exit_selector(outbounds: &[Value]) -> Result<(), String> {
         return Err("Tono-Exit must be a selector".to_string());
     }
     let is_exit = |name: &str| {
-        outbounds.iter().any(|outbound| {
-            tag(outbound) == Some(name)
-                && matches!(
-                    outbound.get("type").and_then(Value::as_str),
-                    Some("vless" | "hysteria2")
-                )
-        })
+        !name.starts_with(crate::three_tier::HOME_TUNNEL_OUTBOUND_PREFIX)
+            && outbounds.iter().any(|outbound| {
+                tag(outbound) == Some(name)
+                    && matches!(
+                        outbound.get("type").and_then(Value::as_str),
+                        Some("vless" | "hysteria2")
+                    )
+            })
     };
     let choices = selector
         .get("outbounds")
@@ -529,7 +533,7 @@ mod tests {
             {"type":"vless","tag":"Fixture Alpha","server":"203.0.113.7","server_port":443,
              "uuid":"00000000-0000-4000-8000-000000000000",
              "tls":{"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
-                    "reality":{"enabled":true,"public_key":"key","short_id":"ab"}}},
+                    "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}},
             {"type":"selector","tag":"Tono-Exit","outbounds":["Fixture Alpha"],"default":"Fixture Alpha"}
         ]);
         runtime
@@ -731,5 +735,94 @@ mod tests {
         runtime["route"]["rules"].as_array_mut().unwrap().push(json!({
             "network":"tcp","domain_suffix":["claude.ai"],"action":"route","outbound":"AI-Bypass"}));
         assert!(admit_owned_runtime(&runtime.to_string()).is_err());
+    }
+
+    #[test]
+    fn home_tunnel_outbounds_are_admitted_across_modes_and_refuse_tampering() {
+        let add_home_tunnel = |runtime: &mut Value| {
+            runtime["outbounds"].as_array_mut().unwrap().extend([
+                json!({
+                    "type": "vless",
+                    "tag": "Tono-Home-Fixture Alpha",
+                    "server": "203.0.113.7",
+                    "server_port": 443,
+                    "uuid": "11111111-1111-4111-8111-111111111111",
+                    "network": "tcp",
+                    "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
+                            "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}
+                }),
+                json!({
+                    "type": "selector",
+                    "tag": "Tono-Home-Residential",
+                    "outbounds": ["Tono-Home-Fixture Alpha"],
+                    "default": "Tono-Home-Fixture Alpha",
+                    "interrupt_exist_connections": true
+                }),
+            ]);
+        };
+
+        let mut stable = compiled();
+        add_home_tunnel(&mut stable);
+        assert_eq!(admit_new_runtime(&stable.to_string()), Ok(()));
+        assert_eq!(admit_owned_runtime(&stable.to_string()), Ok(()));
+
+        let tt_graph = crate::three_tier::graph("Tono-Home-Residential", "Ethernet 7", "198.18.176.0/20").unwrap();
+        let mut strict = compiled();
+        strict["route"] = tt_graph["route"].clone();
+        strict["dns"] = tt_graph["dns"].clone();
+        add_home_tunnel(&mut strict);
+        strict["outbounds"].as_array_mut().unwrap().push(tt_graph["direct_outbound"].clone());
+        assert_eq!(super::admit_strict_runtime(&strict.to_string()), Ok(()));
+
+        let ai_graph = crate::three_tier::ai_home_graph("Tono-Home-Residential", "Ethernet 7", "198.18.176.0/20").unwrap();
+        let mut ai_home = compiled();
+        ai_home["route"] = ai_graph["route"].clone();
+        ai_home["dns"] = ai_graph["dns"].clone();
+        add_home_tunnel(&mut ai_home);
+        ai_home["outbounds"].as_array_mut().unwrap().push(ai_graph["direct_outbound"].clone());
+        assert_eq!(super::admit_ai_home_start_runtime(&ai_home.to_string()), Ok(()));
+
+        // Tampered: reused u: UUID, detour, Tono-Home-* leaked into Tono-Exit, and disabled TLS on both sides.
+        for mutate in [
+            Box::new(|doc: &mut Value| {
+                doc["outbounds"][2]["uuid"] = json!("00000000-0000-4000-8000-000000000000");
+            }) as Box<dyn Fn(&mut Value)>,
+            Box::new(|doc: &mut Value| {
+                doc["outbounds"][2]["detour"] = json!("Tono-Exit");
+            }),
+            Box::new(|doc: &mut Value| {
+                doc["outbounds"][1]["outbounds"] = json!(["Fixture Alpha", "Tono-Home-Fixture Alpha"]);
+            }),
+            Box::new(|doc: &mut Value| {
+                doc["outbounds"][0]["tls"]["enabled"] = json!(false);
+                doc["outbounds"][2]["tls"]["enabled"] = json!(false);
+            }),
+        ] {
+            let mut bad_stable = stable.clone();
+            mutate(&mut bad_stable);
+            assert!(admit_owned_runtime(&bad_stable.to_string()).is_err());
+
+            let mut bad_strict = strict.clone();
+            mutate(&mut bad_strict);
+            assert!(super::admit_strict_runtime(&bad_strict.to_string()).is_err());
+
+            let mut bad_ai = ai_home.clone();
+            mutate(&mut bad_ai);
+            assert!(super::admit_ai_home_start_runtime(&bad_ai.to_string()).is_err());
+        }
+
+        // Lone VLESS outbound named Tono-Home-Residential must be refused in Stable.
+        let mut rogue_stable = compiled();
+        rogue_stable["outbounds"].as_array_mut().unwrap().push(json!({
+            "type": "vless",
+            "tag": "Tono-Home-Residential",
+            "server": "198.51.100.1",
+            "server_port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "network": "tcp",
+            "tls": {"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},
+                    "reality":{"enabled":true,"public_key":"3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08","short_id":"0123456789abcdef"}}
+        }));
+        assert!(admit_owned_runtime(&rogue_stable.to_string()).is_err());
     }
 }
