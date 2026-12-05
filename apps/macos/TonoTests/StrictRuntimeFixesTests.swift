@@ -634,7 +634,7 @@ final class StrictRuntimeFixesTests: XCTestCase {
             outcome: "busy",
             generation: 1,
             components: [.init(name: "pf", readback: "armed", risk: "retained", detail: nil)],
-            stuck: ["pf"],
+            stuck: [],
             finished: false,
             detail: nil
         )
