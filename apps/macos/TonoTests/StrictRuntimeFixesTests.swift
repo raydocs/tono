@@ -692,4 +692,30 @@ final class StrictRuntimeFixesTests: XCTestCase {
         XCTAssertEqual(app.proxyService.activeNodeName, reality.name)
         XCTAssertFalse(app.isConnecting)
     }
+
+    func testUnarmedConnectFailureKeepsProtectedOfflineWhenHelperReportsStrictHold() async {
+        let defaults = AppProfile.defaults
+        let savedSession = defaults.object(forKey: SettingsKey.routingSession)
+        let savedStrict = defaults.object(forKey: "strictRoutingSessionIntent")
+        let savedArmed = KillSwitchService.isArmed
+        defer {
+            KillSwitchService.isArmed = savedArmed
+            defaults.set(savedSession, forKey: SettingsKey.routingSession)
+            defaults.set(savedStrict, forKey: "strictRoutingSessionIntent")
+        }
+        KillSwitchService.isArmed = false
+        defaults.set(true, forKey: "strictRoutingSessionIntent")
+        defaults.set("three-tier", forKey: SettingsKey.routingSession)
+
+        let app = AppState()
+        var runtime = stubbedNetworkProtection()
+        runtime.refreshKillSwitchStatus = { .confirmed(requiresProtectionRecovery: true) }
+        app.networkProtection = runtime
+
+        app.disconnect(releaseKillSwitch: true, afterUnarmedConnectFailure: true)
+        await app.finishPendingDisconnect()
+
+        XCTAssertTrue(app.isProtectionBlocked)
+        XCTAssertTrue(KillSwitchService.isArmed)
+    }
 }

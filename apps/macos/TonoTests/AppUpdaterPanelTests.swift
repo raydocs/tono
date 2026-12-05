@@ -483,4 +483,68 @@ final class AppUpdaterPanelTests: XCTestCase {
         secondContinuation = nil
         await secondTask?.value
     }
+
+    func testBackgroundCheckPreservesOpenUpToDateSheetAndActiveDownload() async throws {
+        var failDiscover = true
+        var backgroundEntered = false
+        var backgroundContinuation: CheckedContinuation<NativeUpdateDownload.Offer?, Error>?
+        var ops = AppUpdater.Operations.live
+        ops.pendingUpdate = { nil }
+        ops.discover = {
+            if failDiscover {
+                throw TestFailure.networkDown
+            }
+            backgroundEntered = true
+            return try await withCheckedThrowingContinuation { cont in
+                backgroundContinuation = cont
+            }
+        }
+        ops.verifyOffer = { _, _ in true }
+
+        let updater = AppUpdater(enabled: true, operations: ops)
+        let app = AppState()
+        updater.attach(appState: app)
+        defer { updater.cancelAutomaticCheck() }
+
+        // User checked once -> panel open on .failed (non-retryable); failing background check must not stick on .idle spinner.
+        updater.openOrCheckForUpdates()
+        await updater.currentCheckTask?.value
+        if case .failed = updater.phase { } else {
+            XCTFail("Expected .failed phase after failed user check, got \(updater.phase)")
+        }
+
+        await updater.runBackgroundCheckIfIdle()
+        if case .failed = updater.phase { } else {
+            XCTFail("Background check failure must not reset open sheet to .idle spinner, got \(updater.phase)")
+        }
+
+        // Now cached offer enters .downloading; an overlapping background check must not overwrite .downloading.
+        let offer = try sampleOffer(version: "0.0.89", size: 512)
+        failDiscover = false
+        var dlContinuation: CheckedContinuation<URL, Error>?
+        let dlEntered = expectation(description: "download started")
+        var ops2 = AppUpdater.Operations.live
+        ops2.pendingUpdate = { nil }
+        ops2.discover = { offer }
+        ops2.verifyOffer = { _, _ in true }
+        ops2.downloadPackage = { _, _ in
+            try await withCheckedThrowingContinuation { cont in
+                dlContinuation = cont
+                dlEntered.fulfill()
+            }
+        }
+        let updater2 = AppUpdater(enabled: true, operations: ops2)
+        updater2.attach(appState: app)
+        defer { updater2.cancelAutomaticCheck() }
+        updater2.openOrCheckForUpdates()
+        await updater2.currentCheckTask?.value
+        updater2.installAvailableUpdate()
+        await fulfillment(of: [dlEntered], timeout: 2)
+        await updater2.runBackgroundCheckIfIdle()
+        XCTAssertFalse(backgroundEntered)
+        XCTAssertEqual(updater2.phase, .downloading(version: "0.0.89", received: 0, total: 512))
+        dlContinuation?.resume(throwing: CancellationError())
+        await updater2.currentInstallTask?.value
+        backgroundContinuation?.resume(returning: nil)
+    }
 }

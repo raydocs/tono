@@ -1,0 +1,14 @@
+## 2026-12-04 · macOS Strict（三层）模式隔离恢复与 AppUpdater 并发修复
+- 归属：G1/G2/G3 macOS 客户端；发现 `MAC-STRICT-PREARM-AND-UPDATER`。
+- 来源：`main @ 74794d75f` → 分支 `fix/macos-pre-0089-strict-and-updater`，PR #1884（未合 main）。
+- 缺陷修复：
+  - `AppUpdater.swift`：后台/常规更新发现检测到 pending receipt 时不再误置 `appState.nativeUpdatePending = true`，避免阻断已连接接班进程的重连与更新提交；取消下载异步收尾在 `activeDownloadID != attemptID` 时直接退出，避免覆盖新一次下载/检查状态；串行化 `runBackgroundCheckIfIdle()` 并在阶段跃迁前后守卫 `!isInstallingOrDownloading` 及保留打开面板的原状态，避免卡死在 `.idle` 转圈或覆盖下载。
+  - `AppState+Connect.swift` / `AppState+Catalog.swift`：Strict 模式中断或 `unarmedFailureCleanup` 在 `!KillSwitchService.isArmed` 时改为查询 `networkProtection.refreshKillSwitchStatus()`，以真实 PF 状态决定 `isProtectionBlocked`，修复未锁网误报 Protected Offline 与 bind 后 arm 前失败却隐藏 Restore internet；`settleRemovedCatalogExit` 按真实持有条件判定阻断。
+  - `ConfigPipeline+ThreeTier.swift` / `AppState+Connect.swift` / `AppState+Hy2AutoSwitch.swift`：Strict（`three-tier`）构建图仅包含 `.vless` 节点（对齐 Helper `StrictRuntimeProof`，不影响 `ai-home`），并在连接准入、手动试用备用通道与 `hy2AutoSwitch` 全面禁用 Strict 下的 hy2 切换。
+  - `AppState+Persistence.swift` / `AppState+Connect.swift`：启动加载普通配置时优先保留 `StrictSessionPersistence` 的 secret 与双端口，连接阶段优先读取 `persistedStrict` 配对端口，修复重连报 `"Strict runtime is immutable"`。
+  - `ConnectionCoordinator.swift` / `AppState+Connect.swift`：`beginPreemptiveRelease`、`restoreInternetPreemptively` 与 `prepareTeardownState` 不再在释放确认前提前销毁 `StrictSessionPersistence` 与 Fake-IP slot 历史。
+  - `AppState+NativeUpdate.swift`：`retireDisconnectedNativeUpdate` 在 `ReleaseWorker` 确认释放成功后立即发布网络已解锁状态，不被后续 `"disconnect"` IPC 错误掩盖；Strict hold 支路不再误报 `TONO_CONNECT_RELEASED`。
+- 工程与测试：先推 RED（CI run 47488152905），再推 GREEN 修复与新增回归；未改 `core-helper` 源码。
+- 验证：本机 `git diff --check`、`records.mjs`；原生 `xcodebuild test` 由托管 `macos-ci` 执行。
+- 候选/发布：仅源码，无新包；随 0.0.89（build 90）发布。
+- 剩余限制：待实机（root PF、Helper 替换、Developer-ID 自更新接力）验证。

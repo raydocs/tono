@@ -91,10 +91,25 @@ extension AppState {
         restoreProxySelection()
 
         if let savedConfig = snapshot.config {
+            let strictHeld = AppProfile.defaults.bool(forKey: "strictRoutingSessionIntent")
+                || DesktopRoutingModeAdmission.persistedSession() == "three-tier"
+            let strict = strictHeld ? StrictSessionPersistence.load() : nil
+            let preservedMixed = config.mixedPort
+            let preservedController = config.externalController
             config = savedConfig
-            // The Mihomo controller credential is ephemeral and never trusted
-            // from disk, including preferences written by older releases.
-            config.secret = runtimeControllerSecret
+            if let strict {
+                config.secret = strict.secret
+                config.mixedPort = strict.mixedPort
+                config.externalController = "127.0.0.1:\(strict.controllerPort)"
+            } else {
+                // The Mihomo controller credential is ephemeral and never trusted
+                // from disk, including preferences written by older releases.
+                config.secret = runtimeControllerSecret
+                if strictHeld {
+                    config.mixedPort = preservedMixed
+                    config.externalController = preservedController
+                }
+            }
         }
 
         // Load subscription metadata from disk only — no network until transport ready.

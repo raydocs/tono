@@ -12,7 +12,14 @@ nonisolated extension ConfigPipeline {
         variant: ThreeTierRoutingContract.Variant = .threeTier
     ) throws -> OwnedSingBoxRuntime {
         guard overlay.claudeHomeSocks5 != nil, overlay.tonoTransport == nil else { throw SingBoxError.unsupportedPolicy }
-        let compiled = try buildSingBoxRuntime(overlay: overlay, nodes: nodes, directPlan: nil, fakeIPSlot: fakeIPSlot)
+        let graphNodes: [ProxyNode]
+        if variant == .threeTier {
+            graphNodes = nodes.filter { $0.type == .vless }
+            guard !graphNodes.isEmpty else { throw SingBoxError.unsupportedPolicy }
+        } else {
+            graphNodes = nodes
+        }
+        let compiled = try buildSingBoxRuntime(overlay: overlay, nodes: graphNodes, directPlan: nil, fakeIPSlot: fakeIPSlot)
         guard var runtime = try JSONSerialization.jsonObject(with: compiled.runtimeJSON) as? [String: Any],
               var outbounds = runtime["outbounds"] as? [[String: Any]],
               let dns = runtime["dns"] as? [String: Any], let servers = dns["servers"] as? [[String: Any]],

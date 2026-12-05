@@ -142,6 +142,15 @@ final class AppUpdater: ObservableObject {
         }
     }
 
+    private var isInstallingOrDownloading: Bool {
+        switch phase {
+        case .downloading, .preparing, .installing:
+            return true
+        case .idle, .checking, .upToDate, .available, .failed:
+            return false
+        }
+    }
+
     private func refreshCanCheckForUpdates() {
         canCheckForUpdates = enabled && !isBusyPhase
     }
@@ -214,6 +223,8 @@ final class AppUpdater: ObservableObject {
 
     func installAvailableUpdate() {
         guard enabled, !isBusyPhase, let appState, let offer = availableOffer else { return }
+        activeCheckTask?.cancel()
+        activeCheckTask = nil
         let version = offer.manifest.appVersion
         let expectedSize = Self.packageSize(for: offer)
         let attemptID = UUID()
@@ -256,7 +267,10 @@ final class AppUpdater: ObservableObject {
                 try await self.operations.installUpdate(appState, offer.bytes, offer.signature, package)
                 self.operations.terminateForUpdate(self.appDelegate)
             } catch {
-                if Task.isCancelled || self.activeDownloadID != attemptID || Self.isCancellation(error) {
+                if self.activeDownloadID != attemptID {
+                    return
+                }
+                if Task.isCancelled || Self.isCancellation(error) {
                     if let offer = self.availableOffer {
                         self.phase = .available(version: offer.manifest.appVersion, packageSize: Self.packageSize(for: offer))
                     } else {
@@ -329,13 +343,14 @@ final class AppUpdater: ObservableObject {
         }
     }
 
-    private func runBackgroundCheckIfIdle() async {
+    func runBackgroundCheckIfIdle() async {
         guard enabled, !isBusyPhase else { return }
-        await performCheck(userInitiated: false)
+        startCheck(userInitiated: false)
+        await activeCheckTask?.value
     }
 
     private func startCheck(userInitiated: Bool) {
-        guard enabled, appState != nil else { return }
+        guard enabled, !isInstallingOrDownloading, appState != nil else { return }
         guard activeCheckTask == nil else {
             if userInitiated {
                 currentCheckUserInitiated = true
@@ -346,7 +361,7 @@ final class AppUpdater: ObservableObject {
         if userInitiated {
             currentCheckUserInitiated = true
         }
-        if userInitiated || availableOffer == nil {
+        if userInitiated || (availableOffer == nil && !isPanelPresented) {
             phase = .checking
         }
         activeCheckTask = Task { @MainActor [weak self] in
@@ -357,25 +372,26 @@ final class AppUpdater: ObservableObject {
     }
 
     private func performCheck(userInitiated: Bool) async {
-        guard enabled, let appState else { return }
+        guard enabled, !isInstallingOrDownloading, let appState else { return }
         if userInitiated {
             currentCheckUserInitiated = true
         }
         defer { currentCheckUserInitiated = false }
+        let previousPhase = phase
         let previousCachedOffer = availableOffer
-        if currentCheckUserInitiated || previousCachedOffer == nil {
+        if currentCheckUserInitiated || (previousCachedOffer == nil && !isPanelPresented) {
             phase = .checking
         }
         do {
             if let pending = try await operations.pendingUpdate(), pending.pending {
-                appState.nativeUpdatePending = true
+                guard !isInstallingOrDownloading else { return }
                 appState.updateIncomplete = true
                 let sentence = NativeUpdateDownload.Copy.pendingUnfinished
                 let retryable = Self.disconnectRetriable(pending)
                 if Self.reportsFailure(
                     userInitiated: currentCheckUserInitiated,
                     offerAccepted: false,
-                    updatePending: appState.nativeUpdatePending
+                    updatePending: pending.pending
                 ) {
                     appState.errorMessage = sentence
                     phase = .failed(
@@ -385,12 +401,13 @@ final class AppUpdater: ObservableObject {
                         retryable: retryable
                     )
                 } else {
-                    restoreSilentCheckPhase(cachedOffer: previousCachedOffer)
+                    restoreSilentCheckPhase(cachedOffer: previousCachedOffer, fallbackPhase: previousPhase)
                 }
                 return
             }
 
             guard let offer = try await operations.discover() else {
+                guard !isInstallingOrDownloading else { return }
                 // Nothing is published on the update channel (the release
                 // host's 404): no update, not a failure. Background checks
                 // stay silent and keep their six-hour cadence.
@@ -400,6 +417,7 @@ final class AppUpdater: ObservableObject {
             }
 
             let available = try await operations.verifyOffer(offer.bytes, offer.signature)
+            guard !isInstallingOrDownloading else { return }
             guard available else {
                 availableOffer = nil
                 phase = currentCheckUserInitiated ? .upToDate : .idle
@@ -409,8 +427,9 @@ final class AppUpdater: ObservableObject {
             availableOffer = offer
             phase = .available(version: offer.manifest.appVersion, packageSize: Self.packageSize(for: offer))
         } catch {
+            guard !isInstallingOrDownloading else { return }
             if Task.isCancelled {
-                restoreSilentCheckPhase(cachedOffer: previousCachedOffer)
+                restoreSilentCheckPhase(cachedOffer: previousCachedOffer, fallbackPhase: previousPhase)
                 return
             }
             // Missing metadata (other than an unpublished channel, above) is
@@ -423,6 +442,7 @@ final class AppUpdater: ObservableObject {
             ) {
                 appState.errorMessage = error.localizedDescription
                 let pending = try? await operations.pendingUpdate()
+                guard !isInstallingOrDownloading else { return }
                 appState.updateIncomplete = pending?.pending ?? appState.nativeUpdatePending
                 let retryable = Self.disconnectRetriable(pending)
                 let (message, detail) = Self.splitFailure(error)
@@ -433,17 +453,25 @@ final class AppUpdater: ObservableObject {
                     retryable: retryable
                 )
             } else {
-                restoreSilentCheckPhase(cachedOffer: previousCachedOffer)
+                restoreSilentCheckPhase(cachedOffer: previousCachedOffer, fallbackPhase: previousPhase)
             }
         }
     }
 
-    private func restoreSilentCheckPhase(cachedOffer: NativeUpdateDownload.Offer?) {
+    private func restoreSilentCheckPhase(
+        cachedOffer: NativeUpdateDownload.Offer?,
+        fallbackPhase: UpdatePhase = .idle
+    ) {
+        guard !isInstallingOrDownloading else { return }
         if let cachedOffer {
             phase = .available(
                 version: cachedOffer.manifest.appVersion,
                 packageSize: Self.packageSize(for: cachedOffer)
             )
+        } else if case .failed = fallbackPhase {
+            phase = fallbackPhase
+        } else if fallbackPhase == .upToDate {
+            phase = .upToDate
         } else {
             phase = .idle
         }

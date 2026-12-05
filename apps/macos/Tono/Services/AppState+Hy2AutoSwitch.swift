@@ -16,6 +16,7 @@ extension AppState {
     /// catalog permits it and Reality has failed enough, or a recent automatic
     /// hy2 success is remembered for this node.
     func applyHy2AutoSwitchForConnect(now: Date = Date()) {
+        guard !strictRoutingSessionActive else { return }
         guard let dial = hy2AutoSwitch.beginAttempt(
             selected: selectedExitNode(),
             catalog: managedCatalogNodes,

@@ -390,11 +390,20 @@ extension AppState {
             if replacement == nil {
                 applyDefaultProxySelection(persist: true)
             }
+            let barrierHeld = wasConnected || KillSwitchService.isArmed || isProtectionBlocked
+                || AppProfile.defaults.bool(forKey: "strictRoutingSessionIntent")
             disconnect(releaseKillSwitch: false)
-            isProtectionBlocked = true
-            errorMessage = String(
-                localized: "The selected cloud server was removed. Strict mode is still blocking traffic. Click Restore internet before choosing another cloud server."
-            )
+            if barrierHeld {
+                isProtectionBlocked = true
+                errorMessage = String(
+                    localized: "The selected cloud server was removed. Strict mode is still blocking traffic. Click Restore internet before choosing another cloud server."
+                )
+            } else {
+                isProtectionBlocked = false
+                errorMessage = String(
+                    localized: "The selected cloud server was removed. Choose another cloud server before connecting."
+                )
+            }
             return
         }
         let action = CatalogRemovedExitAction.decide(
