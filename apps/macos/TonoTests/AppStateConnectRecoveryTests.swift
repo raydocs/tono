@@ -764,4 +764,66 @@ final class AppStateConnectRecoveryTests: XCTestCase {
         releaseReconnect.finish()
         await reconnect.value
     }
+
+    func testStrictRelaunchPrefersAdmittedStrictPortsOverOrdinaryConfig() async {
+        let saved = RuntimeState()
+        let defaults = AppProfile.defaults
+        let savedRoutingMode = defaults.object(forKey: SettingsKey.desktopRoutingMode)
+        let savedRoutingSession = defaults.object(forKey: SettingsKey.routingSession)
+        let savedStrictIntent = defaults.object(forKey: "strictRoutingSessionIntent")
+        let savedSelection = defaults.object(forKey: SettingsKey.selectedProxyTargetName)
+        let savedSecret = defaults.object(forKey: StrictSessionPersistence.secretKey)
+        let savedMixed = defaults.object(forKey: StrictSessionPersistence.mixedPortKey)
+        let savedController = defaults.object(forKey: StrictSessionPersistence.controllerPortKey)
+        let savedDigest = defaults.object(forKey: StrictSessionPersistence.runtimeDigestKey)
+        let blocksConnect = RuntimeCleanup.nativeUpdateBlocksConnect
+        defer {
+            saved.restore()
+            defaults.set(savedRoutingMode, forKey: SettingsKey.desktopRoutingMode)
+            defaults.set(savedRoutingSession, forKey: SettingsKey.routingSession)
+            defaults.set(savedStrictIntent, forKey: "strictRoutingSessionIntent")
+            defaults.set(savedSelection, forKey: SettingsKey.selectedProxyTargetName)
+            defaults.set(savedSecret, forKey: StrictSessionPersistence.secretKey)
+            defaults.set(savedMixed, forKey: StrictSessionPersistence.mixedPortKey)
+            defaults.set(savedController, forKey: StrictSessionPersistence.controllerPortKey)
+            defaults.set(savedDigest, forKey: StrictSessionPersistence.runtimeDigestKey)
+            RuntimeCleanup.nativeUpdateBlocksConnect = blocksConnect
+        }
+
+        let strictSecret = Data(repeating: 5, count: 32).base64EncodedString()
+        StrictSessionPersistence.save(
+            secret: strictSecret,
+            mixedPort: 41_234,
+            controllerPort: 41_235,
+            runtimeDigest: "admitted-strict-digest"
+        )
+        RuntimeCleanup.nativeUpdateBlocksConnect = false
+        KillSwitchService.isArmed = true
+        defaults.set("three-tier", forKey: SettingsKey.desktopRoutingMode)
+        defaults.set("three-tier", forKey: SettingsKey.routingSession)
+        defaults.set(true, forKey: "strictRoutingSessionIntent")
+
+        let app = makeApp()
+        defer {
+            app.connectionCoordinator.cancelConnectionTasks()
+            app.connectionCoordinator.cancelReconnectTasks()
+        }
+        app.proxyRegions = [ProxyRegion(
+            id: AppState.managedCatalogRegionID,
+            name: "TONO CLOUD",
+            nodes: [Fixture.realityNode()]
+        )]
+        app.recordConnectBootSession = {}
+        app.connectionCoordinator.capturedRoutingMode = "three-tier"
+        app.isProtectionBlocked = true
+        app.config.mixedPort = 35_210
+        app.config.externalController = "127.0.0.1:35211"
+
+        app.connect()
+        XCTAssertTrue(app.isConnecting)
+        XCTAssertEqual(app.config.secret, strictSecret)
+        XCTAssertEqual(app.config.mixedPort, 41_234)
+        XCTAssertEqual(app.config.externalController, "127.0.0.1:41235")
+        await cancelAndDrainConnect(app)
+    }
 }

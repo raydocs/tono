@@ -1256,4 +1256,44 @@ final class SingBoxConfigTests: XCTestCase {
             })
         }
     }
+
+    func testThreeTierBuildExcludesHysteria2NodesWhileKeepingVLESSAndAIHomeIntact() throws {
+        let spki = Data(repeating: 7, count: 32).base64EncodedString()
+        let hy2 = try catalogHY2(name: "Fixture Beta · hy2", server: "9.9.9.9", spki: spki)
+        let mixedNodes = try nodes() + [hy2]
+        let overlay = ConfigPipeline.OverlayConfig(
+            mixedPort: 29190,
+            externalController: "127.0.0.1:29191",
+            secret: secret,
+            tunEnabled: true,
+            selectedNodeName: "Fixture Beta",
+            claudeHomeSocks5: .init(
+                host: "9.9.9.8", port: 11080, username: "fixture-user", password: "fixture-password"
+            )
+        )
+        let strictResult = try ConfigPipeline.buildThreeTierSingBoxRuntime(
+            overlay: overlay,
+            nodes: mixedNodes,
+            physicalInterface: "en0",
+            fakeIPSlot: 3,
+            variant: .threeTier
+        )
+        let strictDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: strictResult.runtimeJSON) as? [String: Any])
+        let strictOutbounds = try XCTUnwrap(strictDoc["outbounds"] as? [[String: Any]])
+        XCTAssertFalse(strictOutbounds.contains { $0["type"] as? String == "hysteria2" })
+        XCTAssertTrue(strictOutbounds.contains { $0["type"] as? String == "vless" })
+
+        let aiHomeResult = try ConfigPipeline.buildThreeTierSingBoxRuntime(
+            overlay: overlay,
+            nodes: mixedNodes,
+            physicalInterface: "en0",
+            fakeIPSlot: 3,
+            variant: .aiHome
+        )
+        let aiHomeDoc = try XCTUnwrap(JSONSerialization.jsonObject(with: aiHomeResult.runtimeJSON) as? [String: Any])
+        let aiHomeOutbounds = try XCTUnwrap(aiHomeDoc["outbounds"] as? [[String: Any]])
+        XCTAssertTrue(aiHomeOutbounds.contains {
+            $0["type"] as? String == "hysteria2" && $0["tag"] as? String == "Fixture Beta · hy2"
+        })
+    }
 }

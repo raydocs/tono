@@ -378,4 +378,109 @@ final class AppUpdaterPanelTests: XCTestCase {
         XCTAssertEqual(updates.last?.0, totalSize)
         XCTAssertEqual(updates.last?.1, totalSize)
     }
+
+    func testDiscoveryPendingReceiptDoesNotSetNativeUpdatePending() async {
+        let pendingStatus = HelperManager.UpdateStatus(
+            pending: true,
+            receipt: UpdateContractV1.Receipt(
+                attemptId: String(repeating: "a", count: 64),
+                blockedReason: nil,
+                createdAtUnix: 100,
+                expiresAtUnix: 200,
+                initiatingGeneration: 1,
+                installedLocationSha256: String(repeating: "b", count: 64),
+                kind: "tonoUpdateReceipt",
+                manifestSha256: String(repeating: "c", count: 64),
+                owner: "fixture",
+                phase: .installedIdentityVerified,
+                protocolVersion: 1,
+                requiredRecovery: .connected,
+                successorGeneration: 2,
+                targetId: .macosArm64,
+                updatedAtUnix: 100
+            ),
+            execution: "consumed",
+            disconnectVerified: false,
+            diagnostic: nil
+        )
+        var ops = AppUpdater.Operations.live
+        ops.pendingUpdate = { pendingStatus }
+        ops.discover = { nil }
+
+        let updater = AppUpdater(enabled: true, operations: ops)
+        let app = AppState()
+        app.nativeUpdatePending = false
+        updater.attach(appState: app)
+        defer { updater.cancelAutomaticCheck() }
+
+        updater.openOrCheckForUpdates()
+        await updater.currentCheckTask?.value
+
+        XCTAssertFalse(app.nativeUpdatePending)
+        XCTAssertTrue(app.updateIncomplete)
+    }
+
+    func testCancelledDownloadDoesNotOverwriteNewerDownloadPhase() async throws {
+        let offer = try sampleOffer(version: "0.0.89", size: 512)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tono-updater-race-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let packageFile = tempDir.appendingPathComponent("package.zip")
+        try Data("zip-bytes".utf8).write(to: packageFile)
+
+        var call = 0
+        var firstContinuation: CheckedContinuation<URL, Error>?
+        var secondContinuation: CheckedContinuation<URL, Error>?
+        let firstEntered = expectation(description: "first download entered")
+        let secondEntered = expectation(description: "second download entered")
+
+        var ops = AppUpdater.Operations.live
+        ops.pendingUpdate = { nil }
+        ops.discover = { offer }
+        ops.verifyOffer = { _, _ in true }
+        ops.downloadPackage = { _, onProgress in
+            call += 1
+            let current = call
+            return try await withCheckedThrowingContinuation { cont in
+                if current == 1 {
+                    firstContinuation = cont
+                    firstEntered.fulfill()
+                } else {
+                    onProgress(128, 512)
+                    secondContinuation = cont
+                    secondEntered.fulfill()
+                }
+            }
+        }
+        ops.installUpdate = { _, _, _, _ in }
+        ops.terminateForUpdate = { _ in }
+
+        let updater = AppUpdater(enabled: true, operations: ops)
+        let app = AppState()
+        updater.attach(appState: app)
+        defer { updater.cancelAutomaticCheck() }
+
+        updater.openOrCheckForUpdates()
+        await updater.currentCheckTask?.value
+
+        updater.installAvailableUpdate()
+        let firstTask = updater.currentInstallTask
+        await fulfillment(of: [firstEntered], timeout: 2)
+
+        updater.cancelDownload()
+        updater.installAvailableUpdate()
+        let secondTask = updater.currentInstallTask
+        await fulfillment(of: [secondEntered], timeout: 2)
+
+        firstContinuation?.resume(throwing: CancellationError())
+        firstContinuation = nil
+        await firstTask?.value
+
+        XCTAssertEqual(updater.phase, .downloading(version: "0.0.89", received: 128, total: 512))
+
+        secondContinuation?.resume(returning: packageFile)
+        secondContinuation = nil
+        await secondTask?.value
+    }
 }

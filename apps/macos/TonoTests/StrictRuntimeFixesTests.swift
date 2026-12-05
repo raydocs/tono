@@ -571,4 +571,125 @@ final class StrictRuntimeFixesTests: XCTestCase {
         XCTAssertTrue(AppState.isStrictRuntimeImmutableError(err))
         XCTAssertTrue(AppState.failureRequiresUserAction(err))
     }
+
+    func testSleepPreserveBeforeFirstStrictBindDoesNotReportProtectedOffline() async throws {
+        let defaults = AppProfile.defaults
+        let savedSession = defaults.object(forKey: SettingsKey.routingSession)
+        let savedStrict = defaults.object(forKey: "strictRoutingSessionIntent")
+        let savedArmed = KillSwitchService.isArmed
+        defer {
+            KillSwitchService.isArmed = savedArmed
+            defaults.set(savedSession, forKey: SettingsKey.routingSession)
+            defaults.set(savedStrict, forKey: "strictRoutingSessionIntent")
+        }
+        KillSwitchService.isArmed = false
+        defaults.removeObject(forKey: "strictRoutingSessionIntent")
+        defaults.removeObject(forKey: SettingsKey.routingSession)
+
+        let app = AppState()
+        app.networkProtection = stubbedNetworkProtection()
+        app.connectionCoordinator.capturedRoutingMode = "three-tier"
+
+        app.disconnect(releaseKillSwitch: false)
+        await app.finishPendingDisconnect()
+
+        XCTAssertFalse(app.isProtectionBlocked)
+    }
+
+    func testPreemptiveRestoreFailureRetainsStrictSessionPersistence() async throws {
+        let defaults = AppProfile.defaults
+        let savedStrict = defaults.object(forKey: "strictRoutingSessionIntent")
+        let savedSession = defaults.object(forKey: SettingsKey.routingSession)
+        let savedSecret = defaults.object(forKey: StrictSessionPersistence.secretKey)
+        let savedMixed = defaults.object(forKey: StrictSessionPersistence.mixedPortKey)
+        let savedController = defaults.object(forKey: StrictSessionPersistence.controllerPortKey)
+        let savedDigest = defaults.object(forKey: StrictSessionPersistence.runtimeDigestKey)
+        let savedFakeIP = defaults.object(forKey: SingBoxFakeIPRotation.rememberedDefaultsKey)
+        let savedArmed = KillSwitchService.isArmed
+        defer {
+            KillSwitchService.isArmed = savedArmed
+            defaults.set(savedStrict, forKey: "strictRoutingSessionIntent")
+            defaults.set(savedSession, forKey: SettingsKey.routingSession)
+            defaults.set(savedSecret, forKey: StrictSessionPersistence.secretKey)
+            defaults.set(savedMixed, forKey: StrictSessionPersistence.mixedPortKey)
+            defaults.set(savedController, forKey: StrictSessionPersistence.controllerPortKey)
+            defaults.set(savedDigest, forKey: StrictSessionPersistence.runtimeDigestKey)
+            defaults.set(savedFakeIP, forKey: SingBoxFakeIPRotation.rememberedDefaultsKey)
+        }
+
+        let secret = Data(repeating: 9, count: 32).base64EncodedString()
+        StrictSessionPersistence.save(
+            secret: secret,
+            mixedPort: 35_210,
+            controllerPort: 35_211,
+            runtimeDigest: "bound-digest-busy"
+        )
+        defaults.set(true, forKey: "strictRoutingSessionIntent")
+        defaults.set("three-tier", forKey: SettingsKey.routingSession)
+        KillSwitchService.isArmed = true
+
+        let app = AppState()
+        app.networkProtection = stubbedNetworkProtection()
+        let busy = HelperManager.ReleaseOutcome(
+            outcome: "busy",
+            generation: 1,
+            components: [.init(name: "pf", readback: "armed", risk: "retained", detail: nil)],
+            stuck: ["pf"],
+            finished: false,
+            detail: nil
+        )
+        app.preemptiveReleaseOperation = { _, _, _ in (.success(busy), nil) }
+
+        app.restoreInternetPreemptively()
+        await app.finishPendingDisconnect()
+
+        XCTAssertEqual(StrictSessionPersistence.load()?.runtimeDigest, "bound-digest-busy")
+        XCTAssertTrue(app.isProtectionBlocked)
+    }
+
+    func testTryBackupChannelManuallyNoOpsDuringStrictSession() async throws {
+        let storage = ConfigStorage.shared
+        let savedFiles = ["regions.json", "rules.json", "config.json"].map { name in
+            let url = storage.appSupportDirectory.appendingPathComponent(name)
+            return (url, try? Data(contentsOf: url))
+        }
+        let defaults = AppProfile.defaults
+        let savedSession = defaults.object(forKey: SettingsKey.routingSession)
+        let savedStrict = defaults.object(forKey: "strictRoutingSessionIntent")
+        let savedSelection = defaults.object(forKey: SettingsKey.selectedProxyTargetName)
+        let savedArmed = KillSwitchService.isArmed
+        let app = AppState()
+        defer {
+            app.connectionCoordinator.cancelConnectionTasks()
+            app.connectionCoordinator.cancelReconnectTasks()
+            KillSwitchService.isArmed = savedArmed
+            defaults.set(savedSession, forKey: SettingsKey.routingSession)
+            defaults.set(savedStrict, forKey: "strictRoutingSessionIntent")
+            defaults.set(savedSelection, forKey: SettingsKey.selectedProxyTargetName)
+            for (url, data) in savedFiles {
+                if let data { try? storage.writeSensitive(data, to: url) }
+                else { try? FileManager.default.removeItem(at: url) }
+            }
+            ManagedExitCatalogOwnership.purge()
+        }
+
+        ManagedExitCatalogOwnership.adopt("strict-backup-owner")
+        KillSwitchService.isArmed = false
+        defaults.set(true, forKey: "strictRoutingSessionIntent")
+        try app.coreRuntime.captureRoutingMode("three-tier", physicalInterface: "en0")
+        let reality = Fixture.realityNode(name: "Los Angeles · Mesa", id: "mesa")
+        var hy2 = Fixture.hy2Node(name: "Los Angeles · Mesa · hy2", id: "mesa-hy2")
+        hy2.certificatePublicKeySHA256 = Data(repeating: 7, count: 32).base64EncodedString()
+        try await app.installManagedExitCatalog(
+            try exitCatalog([reality, hy2], revision: 12, owner: "strict-backup-owner"),
+            persistCache: false,
+            allowRuntimeTransition: false
+        )
+        XCTAssertTrue(app.applyProxySelection(reality.name))
+
+        app.tryBackupChannelManually()
+
+        XCTAssertEqual(app.proxyService.activeNodeName, reality.name)
+        XCTAssertFalse(app.isConnecting)
+    }
 }
