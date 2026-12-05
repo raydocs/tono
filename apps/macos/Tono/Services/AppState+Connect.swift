@@ -84,7 +84,6 @@ extension AppState {
                             // clears the strike count; "Choose Reality" above
                             // stays the action to take.
                             let refusal = self.errorMessage ?? reason
-                            self.noteProtectionLoss(NetworkLossReport.connectReleased)
                             self.releaseAfterPausedFailure(
                                 pending: refusal + " "
                                     + String(localized: "Tono is restoring this Mac's normal internet; AI services stay blocked."),
@@ -110,6 +109,12 @@ extension AppState {
                     )
                 } catch {
                     self.errorMessage = error.localizedDescription
+                    return (false, UUID())
+                }
+                if capturedRoutingMode == "three-tier",
+                   let selected = self.selectedExitNode(),
+                   selected.type != .vless {
+                    self.errorMessage = String(localized: "Strict mode requires a VLESS Reality (TCP) server. Choose a primary server before connecting.")
                     return (false, UUID())
                 }
                 do {
@@ -165,23 +170,20 @@ extension AppState {
                         || self.isProtectionUnconfirmed
                         || KillSwitchService.isArmed)
                 let persistedStrict = strictReconnectActive ? StrictSessionPersistence.load() : nil
-                if strictReconnectActive,
-                   !(self.config.mixedPort == 28_990 && self.config.externalController == "127.0.0.1:9090"),
-                   self.config.mixedPort > 0,
-                   !self.config.externalController.isEmpty,
-                   let controllerPort = self.config.externalController
-                       .split(separator: ":").last
-                       .flatMap({ Int($0) }),
-                   controllerPort > 0 {
-                    sessionPorts = (self.config.mixedPort, controllerPort)
-                    if let persistedStrict {
-                        self.config.secret = persistedStrict.secret
-                    }
-                } else if let persistedStrict {
+                if let persistedStrict {
                     sessionPorts = (persistedStrict.mixedPort, persistedStrict.controllerPort)
                     self.config.mixedPort = persistedStrict.mixedPort
                     self.config.externalController = "127.0.0.1:\(persistedStrict.controllerPort)"
                     self.config.secret = persistedStrict.secret
+                } else if strictReconnectActive,
+                          !(self.config.mixedPort == 28_990 && self.config.externalController == "127.0.0.1:9090"),
+                          self.config.mixedPort > 0,
+                          !self.config.externalController.isEmpty,
+                          let controllerPort = self.config.externalController
+                              .split(separator: ":").last
+                              .flatMap({ Int($0) }),
+                          controllerPort > 0 {
+                    sessionPorts = (self.config.mixedPort, controllerPort)
                 } else {
                     sessionPorts = SessionRuntimePorts.allocatePair()
                     self.config.mixedPort = sessionPorts.mixed
@@ -902,9 +904,11 @@ extension AppState {
     /// A released host starts a genuinely new story; stale failure history
     /// must not let a single failure in a future session trip the "repeated
     /// three times" pause. Shared by every path that releases the barrier.
-    func resetReleasedSessionHistory() {
-        coreRuntime.clearRememberedInstalledFakeIP()
-        StrictSessionPersistence.clear()
+    func resetReleasedSessionHistory(clearStrictMaterial: Bool = true) {
+        if clearStrictMaterial {
+            coreRuntime.clearRememberedInstalledFakeIP()
+            StrictSessionPersistence.clear()
+        }
         lastProtectedFailureSignature = nil
         consecutiveProtectedFailureCount = 0
         consecutiveProtectionRepairCount = 0
@@ -964,7 +968,7 @@ extension AppState {
         let updateWasPending = nativeUpdatePending || RuntimeCleanup.nativeUpdatePending
         connectionCoordinator.beginPreemptiveRelease()
         prepareTeardownState(releaseKillSwitch: true)
-        resetReleasedSessionHistory()
+        resetReleasedSessionHistory(clearStrictMaterial: false)
         isDisconnecting = true
         disconnectionStartedAt = Date()
         disconnectionStage = .restoringNetwork
@@ -1146,7 +1150,7 @@ extension AppState {
         // restoration, and PF disarm have all committed.
         self.isProtectionBlocked = !releaseKillSwitch || protectionMayBeActive
         if releaseKillSwitch {
-            self.resetReleasedSessionHistory()
+            self.resetReleasedSessionHistory(clearStrictMaterial: false)
         }
         // Connection-scoped observations. `/connections` stops arriving once the
         // core is gone, so leaving these set would have the next session judge a
@@ -1446,9 +1450,20 @@ extension AppState {
                         // session must not publish Protected Offline over an
                         // open host (R1-F2). Every armed path keeps the
                         // claim, and an incomplete release stays fail-closed.
-                        if !releaseKillSwitch, !KillSwitchService.isArmed,
-                           self?.strictRoutingSessionActive != true {
-                            transitionLeavesProtectionBlocked = false
+                        if !releaseKillSwitch, !KillSwitchService.isArmed {
+                            if self?.strictRoutingSessionActive == true {
+                                switch await networkProtection.refreshKillSwitchStatus() {
+                                case .confirmed(requiresProtectionRecovery: false):
+                                    transitionLeavesProtectionBlocked = false
+                                case .confirmed(requiresProtectionRecovery: true):
+                                    KillSwitchService.isArmed = true
+                                    transitionLeavesProtectionBlocked = true
+                                case .unavailable, .rejected:
+                                    transitionLeavesProtectionBlocked = true
+                                }
+                            } else {
+                                transitionLeavesProtectionBlocked = false
+                            }
                         } else {
                             transitionLeavesProtectionBlocked = true
                         }
@@ -1477,28 +1492,47 @@ extension AppState {
                 transitionLeavesProtectionBlocked = true
             }
             if unarmedFailureCleanup, !KillSwitchService.isArmed {
-                // The helper steps above are best-effort cleanup here. No Kill
-                // Switch holds this host, so do not publish Protected Offline,
-                // and keep the connect failure the user needs instead of a
-                // teardown message about a runtime this attempt never started.
-                // A failed DNS restore is real, though: an earlier session's
-                // loopback DNS may still be applied with no PF behind it.
-                transitionLeavesProtectionBlocked = false
-                var cleanupErrors: [String] = []
-                if systemProxyDisableFailed {
-                    cleanupErrors.append(String(
-                        localized: "System proxy could not be turned off. Disable the proxy manually in System Settings > Network."
-                    ))
+                let strictSessionHeld: Bool
+                if AppProfile.defaults.bool(forKey: "strictRoutingSessionIntent")
+                    || self?.strictRoutingSessionActive == true {
+                    switch await networkProtection.refreshKillSwitchStatus() {
+                    case .confirmed(requiresProtectionRecovery: false):
+                        strictSessionHeld = false
+                    case .confirmed(requiresProtectionRecovery: true):
+                        KillSwitchService.isArmed = true
+                        strictSessionHeld = true
+                    case .unavailable, .rejected:
+                        strictSessionHeld = true
+                    }
+                } else {
+                    strictSessionHeld = false
                 }
-                if coreVerifiedStillRunning {
-                    cleanupErrors.append("The protected core could not be stopped; retry disconnecting.")
+                if strictSessionHeld {
+                    transitionLeavesProtectionBlocked = true
+                } else {
+                    // The helper steps above are best-effort cleanup here. No Kill
+                    // Switch holds this host, so do not publish Protected Offline,
+                    // and keep the connect failure the user needs instead of a
+                    // teardown message about a runtime this attempt never started.
+                    // A failed DNS restore is real, though: an earlier session's
+                    // loopback DNS may still be applied with no PF behind it.
+                    transitionLeavesProtectionBlocked = false
+                    var cleanupErrors: [String] = []
+                    if systemProxyDisableFailed {
+                        cleanupErrors.append(String(
+                            localized: "System proxy could not be turned off. Disable the proxy manually in System Settings > Network."
+                        ))
+                    }
+                    if coreVerifiedStillRunning {
+                        cleanupErrors.append("The protected core could not be stopped; retry disconnecting.")
+                    }
+                    if let dnsRestoreFailure {
+                        cleanupErrors.append(
+                            "Protected DNS restore failed, so this Mac may be unable to resolve names. The Support page has a recovery command. \(dnsRestoreFailure)"
+                        )
+                    }
+                    transitionError = cleanupErrors.isEmpty ? nil : cleanupErrors.joined(separator: " ")
                 }
-                if let dnsRestoreFailure {
-                    cleanupErrors.append(
-                        "Protected DNS restore failed, so this Mac may be unable to resolve names. The Support page has a recovery command. \(dnsRestoreFailure)"
-                    )
-                }
-                transitionError = cleanupErrors.isEmpty ? nil : cleanupErrors.joined(separator: " ")
             }
 
             var selectiveRecoveryPending: Bool?
@@ -1518,7 +1552,7 @@ extension AppState {
                     }
                     if releaseKillSwitch, !transitionLeavesProtectionBlocked {
                         AppProfile.defaults.removeObject(forKey: "strictRoutingSessionIntent")
-                        if releaseDisposition == .explicit {
+                        if releaseDisposition == .explicit || self.strictRoutingSessionActive == false {
                             self.coreRuntime.retireRoutingMode()
                             self.coreRuntime.clearRememberedInstalledFakeIP()
                             StrictSessionPersistence.clear()
@@ -3320,7 +3354,6 @@ extension AppState {
             "protected_dns_broken_retries_exhausted",
             details: ["audits": String(consecutiveProtectedDNSBrokenAudits)]
         )
-        noteProtectionLoss(NetworkLossReport.connectReleased)
         releaseAfterPausedFailure(
             pending: String(localized: "Protected DNS did not take effect after repeated reconnects: macOS is still resolving through another DNS server. Tono is restoring this Mac's normal internet; AI services stay blocked."),
             released: String(localized: "Protected DNS did not take effect after repeated reconnects: macOS is still resolving through another DNS server. This Mac is back on its normal internet and AI services stay blocked. Connect again when you are ready."),
@@ -3355,6 +3388,7 @@ extension AppState {
                 ?? String(localized: "Strict mode is still blocking traffic. Click Restore internet to resume normal internet access.")
             return
         }
+        noteProtectionLoss(NetworkLossReport.connectReleased)
         disconnect(releaseKillSwitch: true, automaticFailureRelease: true)
         errorMessage = pending
         let generation = connectionCoordinator.protectionOperationGeneration
@@ -3399,7 +3433,6 @@ extension AppState {
             ]
         )
         let detail = " (" + summary + ")"
-        noteProtectionLoss(NetworkLossReport.connectReleased)
         releaseAfterPausedFailure(
             pending: String(localized: "DNS conflict: a corporate VPN, profile or /etc/resolver rule sends some domains to a DNS server outside Tono's protection. Tono is restoring this Mac's normal internet; AI services stay blocked. Turn that rule off, then connect again.")
                 + detail,
@@ -3465,7 +3498,8 @@ extension AppState {
     }
 
     func shouldOfferManualBackupChannel() -> Bool {
-        ManualBackupChannelOffer.shouldShow(
+        guard !strictRoutingSessionActive else { return false }
+        return ManualBackupChannelOffer.shouldShow(
             hasSibling: backupHy2SiblingName() != nil,
             protectionBlocked: isProtectionBlocked,
             connecting: isConnecting,
@@ -3478,6 +3512,7 @@ extension AppState {
     /// User-tapped next hand. The automatic same-node move is A17
     /// (`Hy2AutoSwitch`), gated by the catalog's `hy2AutoSwitch`.
     func tryBackupChannelManually() {
+        guard !strictRoutingSessionActive else { return }
         guard let backup = backupHy2SiblingName() else { return }
         hy2AutoSwitch.noteManualSelection(backup)
         guard applyProxySelection(backup) else { return }

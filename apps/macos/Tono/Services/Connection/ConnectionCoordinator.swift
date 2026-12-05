@@ -72,11 +72,13 @@ final class ConnectionCoordinator {
     /// An explicit release or proven orphan ends the session's mode. Its record goes with it:
     /// a later arm is a new connect's, which captures again. Strict intent
     /// stays until Restore internet is confirmed.
-    func retireCapturedRoutingMode() {
+    func retireCapturedRoutingMode(clearStrictMaterial: Bool = true) {
         capturedRoutingMode = nil
         AppProfile.defaults.removeObject(forKey: SettingsKey.routingSession)
-        SingBoxFakeIPRotation.clearRememberedInstalled(in: AppProfile.defaults)
-        StrictSessionPersistence.clear()
+        if clearStrictMaterial {
+            SingBoxFakeIPRotation.clearRememberedInstalled(in: AppProfile.defaults)
+            StrictSessionPersistence.clear()
+        }
     }
 
     /// Retires the current helper session and replaces it with a fresh
@@ -92,7 +94,7 @@ final class ConnectionCoordinator {
     /// writers, and the earlier session's late helper requests carry its
     /// generation. Teardowns still queued cannot publish over the result.
     func beginPreemptiveRelease() {
-        retireCapturedRoutingMode()
+        retireCapturedRoutingMode(clearStrictMaterial: false)
         bumpGeneration()
         cancelConnectionTasks()
         cancelReconnectTasks()

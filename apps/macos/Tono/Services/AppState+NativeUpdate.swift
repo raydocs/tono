@@ -235,28 +235,33 @@ extension AppState {
             guard let self else { return }
             try await self.performStrictNativeUpdateRelease()
         }
+        let publishStrictRelease = {
+            self.launchProtectionSequence &+= 1
+            KillSwitchService.isArmed = false
+            self.isProtectionBlocked = false
+            AppProfile.defaults.removeObject(forKey: "strictRoutingSessionIntent")
+            self.connectionCoordinator.retireCapturedRoutingMode()
+            self.coreRuntime.retireRoutingMode()
+            self.resetReleasedSessionHistory()
+        }
         let released: HelperManager.UpdateStatus
         if strictRoutingSessionActive {
             try await performStrictRelease()
+            publishStrictRelease()
             released = try await nativeUpdate("disconnect")
         } else {
             do {
                 released = try await nativeUpdate("disconnect")
             } catch where Self.isStrictUpdateDisconnectRefusal(error) {
                 try await performStrictRelease()
+                publishStrictRelease()
                 released = try await nativeUpdate("disconnect")
             }
         }
         guard released.disconnectVerified == true else { throw NativeUpdateDownload.failure(NativeUpdateDownload.Copy.disconnectUnconfirmed) }
         // An evidence archive failure cannot undo verified PF release.
         // Publish it before retirement so the UI cannot retain protection.
-        launchProtectionSequence &+= 1
-        KillSwitchService.isArmed = false
-        isProtectionBlocked = false
-        AppProfile.defaults.removeObject(forKey: "strictRoutingSessionIntent")
-        connectionCoordinator.retireCapturedRoutingMode()
-        coreRuntime.retireRoutingMode()
-        resetReleasedSessionHistory()
+        publishStrictRelease()
         let retired = try await nativeUpdate("retire")
         guard !retired.pending else { throw NativeUpdateDownload.failure(NativeUpdateDownload.Copy.retirementUnconfirmed) }
         nativeUpdatePending = false

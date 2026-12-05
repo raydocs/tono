@@ -778,4 +778,57 @@ final class NativeUpdateCallerTests: XCTestCase {
         XCTAssertFalse(KillSwitchService.isArmed)
         XCTAssertFalse(app.nativeUpdatePending)
     }
+
+    func testStrictReleasePublishesRestoredNetworkEvenIfDisconnectThrows() async {
+        let armed = KillSwitchService.isArmed
+        let pending = RuntimeCleanup.nativeUpdatePending
+        let blocksConnect = RuntimeCleanup.nativeUpdateBlocksConnect
+        let recovery = RuntimeCleanup.nativeUpdateRecovery
+        let strictIntent = AppProfile.defaults.object(forKey: "strictRoutingSessionIntent")
+        let routingSession = AppProfile.defaults.object(forKey: SettingsKey.routingSession)
+        defer {
+            KillSwitchService.isArmed = armed
+            RuntimeCleanup.nativeUpdatePending = pending
+            RuntimeCleanup.nativeUpdateBlocksConnect = blocksConnect
+            RuntimeCleanup.nativeUpdateRecovery = recovery
+            AppProfile.defaults.set(strictIntent, forKey: "strictRoutingSessionIntent")
+            AppProfile.defaults.set(routingSession, forKey: SettingsKey.routingSession)
+        }
+        AppProfile.defaults.set(true, forKey: "strictRoutingSessionIntent")
+        AppProfile.defaults.set("three-tier", forKey: SettingsKey.routingSession)
+        KillSwitchService.isArmed = true
+        RuntimeCleanup.nativeUpdatePending = true
+        RuntimeCleanup.nativeUpdateBlocksConnect = true
+        RuntimeCleanup.nativeUpdateRecovery = .protectedOffline
+
+        let app = AppState()
+        app.isProtectionBlocked = true
+        var calls: [String] = []
+        do {
+            try await app.retireDisconnectedNativeUpdate(
+                nativeUpdate: { operation in
+                    calls.append(operation)
+                    switch operation {
+                    case "status":
+                        return self.status(.preparing, execution: "staged")
+                    case "disconnect":
+                        throw Failure.preparation
+                    default:
+                        throw Failure.preparation
+                    }
+                },
+                strictRelease: {
+                    calls.append("strictRelease")
+                }
+            )
+            XCTFail("Expected disconnect failure to propagate")
+        } catch {
+            // Expected after ReleaseWorker restored the network.
+        }
+
+        XCTAssertEqual(calls, ["status", "strictRelease", "disconnect"])
+        XCTAssertFalse(app.isProtectionBlocked)
+        XCTAssertFalse(KillSwitchService.isArmed)
+        XCTAssertFalse(app.strictRoutingSessionActive)
+    }
 }
