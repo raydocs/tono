@@ -171,6 +171,14 @@ impl ProtocolInfo {
             && self.protocol.revision
                 >= crate::MIN_SERVICE_REVISION_FOR_SING_BOX_DIRECT_TCP_ENDPOINTS
     }
+
+    /// Whether `StartClash` admits localized/Unicode physical interface aliases in owned
+    /// three-tier and AI Home sing-box graphs.
+    pub const fn supports_unicode_physical_interface(&self) -> bool {
+        self.protocol.epoch == ProtocolVersion::current().epoch
+            && self.protocol.revision
+                >= crate::MIN_SERVICE_REVISION_FOR_UNICODE_PHYSICAL_INTERFACE
+    }
 }
 
 /// The image file name selects the engine. Omitted and unknown names stay mihomo,
