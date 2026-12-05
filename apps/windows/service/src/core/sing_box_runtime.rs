@@ -597,6 +597,41 @@ mod tests {
     }
 
     #[test]
+    fn service_admits_ai_home_and_three_tier_with_localized_interface_alias() {
+        let ai_home = crate::three_tier::ai_home_graph(
+            "Tono-Home-Residential",
+            "以太网",
+            "198.18.176.0/20",
+        )
+        .unwrap();
+        let mut ai_runtime = compiled();
+        ai_runtime["route"] = ai_home["route"].clone();
+        ai_runtime["dns"] = ai_home["dns"].clone();
+        ai_runtime["outbounds"].as_array_mut().unwrap().extend([
+            json!({"type":"socks","tag":"Tono-Home-Residential","server":"isp.decodo.com","server_port":10001,
+                "version":"5","username":"fixture-user","password":"fixture-password","network":"tcp","detour":"Tono-Exit"}),
+            ai_home["direct_outbound"].clone(),
+        ]);
+        assert_eq!(super::admit_ai_home_start_runtime(&ai_runtime.to_string()), Ok(()));
+
+        let three_tier = crate::three_tier::graph(
+            "Tono-Home-Residential",
+            "以太网",
+            "198.18.176.0/20",
+        )
+        .unwrap();
+        let mut strict_runtime = compiled();
+        strict_runtime["route"] = three_tier["route"].clone();
+        strict_runtime["dns"] = three_tier["dns"].clone();
+        strict_runtime["outbounds"].as_array_mut().unwrap().extend([
+            json!({"type":"socks","tag":"Tono-Home-Residential","server":"203.0.113.60","server_port":11080,
+                "version":"5","username":"fixture-user","password":"fixture-password","network":"tcp","detour":"Tono-Exit"}),
+            three_tier["direct_outbound"].clone(),
+        ]);
+        assert_eq!(super::admit_strict_runtime(&strict_runtime.to_string()), Ok(()));
+    }
+
+    #[test]
     fn compiler_secret_is_admitted_and_exposed_controllers_are_not() {
         let document = compiled().to_string();
         assert!(admit_owned_runtime(&document).is_ok());

@@ -407,6 +407,29 @@ mod tests {
         assert!(!rules.contains(&json!({"network": ["udp", "icmp"], "port": STUN_UDP_PORTS.as_slice(), "action": "reject"})));
     }
 
+    #[test]
+    fn localized_windows_interface_aliases_are_admitted_in_owned_graphs() {
+        for alias in ["以太网", "以太网 2", "Ethernet (Realtek)"] {
+            let ai_home = ai_home_graph("Tono-Home-Residential", alias, "198.18.128.0/20").unwrap();
+            assert_eq!(ai_home["direct_outbound"]["bind_interface"], alias);
+            let three_tier = graph("Tono-Home-Residential", alias, "198.18.128.0/20").unwrap();
+            assert_eq!(three_tier["direct_outbound"]["bind_interface"], alias);
+        }
+        let over_limit = "网".repeat(257);
+        for invalid in [
+            "",
+            " 以太网",
+            "以太网\n",
+            "Tono",
+            "Loopback",
+            "lo0",
+            "utun0",
+            over_limit.as_str(),
+        ] {
+            assert!(ai_home_graph("Tono-Home-Residential", invalid, "198.18.128.0/20").is_err());
+        }
+    }
+
     fn home_before_x(rules: &[Value], home_host: &str, cloud_host: &str) -> bool {
         let home_at = rules.iter().position(|rule| {
             rule["domain_suffix"].as_array().is_some_and(|suffixes| suffixes.iter().any(|suffix| suffix == home_host))
