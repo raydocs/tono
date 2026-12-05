@@ -14,13 +14,12 @@ resolver = "2"
 
 [profile.release]
 panic = "unwind"
-codegen-units = 1
+codegen-units = 16
 lto = "thin"
 opt-level = 3
-debug = 1
+debug = false
 strip = "symbols"
 overflow-checks = false
-split-debuginfo = "unpacked"
 rpath = false
 
 [profile.dev]

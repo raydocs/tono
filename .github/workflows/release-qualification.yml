@@ -2,12 +2,19 @@ name: Release qualification
 
 on:
   workflow_call:
+    inputs:
+      platform:
+        description: Target release platform scope (all, macos, windows)
+        required: false
+        type: string
+        default: all
 
 permissions:
   contents: read
 
 jobs:
   sing-box-input:
+    if: inputs.platform != 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -22,6 +29,7 @@ jobs:
           retention-days: 14
 
   windows-core:
+    if: inputs.platform != 'macos'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -31,6 +39,7 @@ jobs:
         run: cargo test --locked -p tono-core
 
   windows-frontend:
+    if: inputs.platform != 'macos'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -51,6 +60,7 @@ jobs:
       - run: pnpm test
 
   macos-policy:
+    if: inputs.platform != 'windows'
     needs: sing-box-input
     runs-on: macos-26
     timeout-minutes: 15
