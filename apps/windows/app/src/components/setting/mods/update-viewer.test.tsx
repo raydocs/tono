@@ -11,7 +11,10 @@ import { createRef, type ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
+  hasOffer: true,
+  loading: false,
   body: 'Release notes' as string | undefined,
+  checkUpdate: vi.fn(),
   download: vi.fn(),
   install: vi.fn(),
   downloadAndInstall: vi.fn(),
@@ -22,14 +25,18 @@ const mocks = vi.hoisted(() => ({
 }))
 vi.mock('@/hooks/use-update', () => ({
   useUpdate: () => ({
-    updateInfo: {
-      version: '1.2.3',
-      manifestSha256: 'a'.repeat(64),
-      body: mocks.body,
-      download: mocks.download,
-      install: mocks.install,
-      downloadAndInstall: mocks.downloadAndInstall,
-    },
+    updateInfo: mocks.hasOffer
+      ? {
+          version: '1.2.3',
+          manifestSha256: 'a'.repeat(64),
+          body: mocks.body,
+          download: mocks.download,
+          install: mocks.install,
+          downloadAndInstall: mocks.downloadAndInstall,
+        }
+      : undefined,
+    checkUpdate: mocks.checkUpdate,
+    loading: mocks.loading,
   }),
 }))
 vi.mock('@/services/update', () => ({
@@ -58,6 +65,8 @@ import { UpdateViewer } from './update-viewer'
 afterEach(cleanup)
 beforeEach(() => {
   vi.resetAllMocks()
+  mocks.hasOffer = true
+  mocks.loading = false
   mocks.body = 'Release notes'
 })
 
@@ -286,10 +295,58 @@ describe('Windows Service-owned update caller', () => {
 
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(mocks.cancel).toHaveBeenCalledOnce()
-    expect(screen.queryByRole('dialog')).toBeNull()
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await act(async () =>
       stop(new Error('TONO_UPDATE_CANCELLED: update download cancelled')),
     )
     expect(screen.getByTestId('progress-mirror').textContent).toBe('idle')
+  })
+
+  it('keeps the dialog open after Finished or refused cancellation, and revalidates when opened without an offer', async () => {
+    mocks.hasOffer = false
+    const emptyRef = createRef<{ open: () => void; close: () => void }>()
+    render(
+      <UpdateStateProvider>
+        <UpdateViewer ref={emptyRef} />
+      </UpdateStateProvider>,
+    )
+    act(() => emptyRef.current?.open())
+    expect(mocks.checkUpdate).toHaveBeenCalledOnce()
+    expect(
+      (
+        screen.getByRole('button', {
+          name: 'settings.modals.update.actions.update',
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(true)
+
+    cleanup()
+    mocks.hasOffer = true
+    let resolveInstall!: () => void
+    mocks.nativeInstall.mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveInstall = resolve
+      }),
+    )
+    mocks.cancel.mockResolvedValue(false)
+    clickUpdate()
+    const progress = mocks.nativeInstall.mock.calls[0][1]
+    act(() => {
+      progress({ event: 'Started', data: { contentLength: 1000 } })
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'shared.actions.cancel' }))
+    })
+    expect(mocks.cancel).toHaveBeenCalledOnce()
+    expect(screen.getByRole('dialog')).toBeDefined()
+
+    mocks.cancel.mockClear()
+    act(() => {
+      progress({ event: 'Finished' })
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(mocks.cancel).not.toHaveBeenCalled()
+    expect(screen.getByRole('dialog')).toBeDefined()
+    await act(async () => resolveInstall())
   })
 })

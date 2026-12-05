@@ -1493,4 +1493,33 @@ reality-opts:
             assert_eq!(build_runtime(req).unwrap_err(), SingBoxError::UnsupportedPolicy);
         }
     }
+
+    #[test]
+    fn owned_graphs_compile_and_admit_localized_windows_interface_aliases() {
+        let nodes = nodes();
+        let routing = CatalogRouting {
+            home_socks5: Some(crate::CatalogHomeSocks5 {
+                host: "isp.decodo.com".into(),
+                port: 10001,
+                username: "fixture-user".into(),
+                password: "fixture-password".into(),
+            }),
+            ..CatalogRouting::default()
+        };
+        let ai_home = build_ai_home_runtime(input(&nodes, &routing), "以太网").unwrap();
+        let ai_home_doc: Value = serde_json::from_str(ai_home.runtime_json()).unwrap();
+        assert_eq!(crate::three_tier::admit_ai_home_runtime(&ai_home_doc), Ok(true));
+        assert!(ai_home_doc["outbounds"].as_array().unwrap().iter().any(|outbound| {
+            outbound["tag"] == crate::three_tier::AI_HOME_DIRECT
+                && outbound["bind_interface"] == "以太网"
+        }));
+
+        let three_tier = build_three_tier_runtime(input(&nodes, &routing), "以太网").unwrap();
+        let three_tier_doc: Value = serde_json::from_str(three_tier.runtime_json()).unwrap();
+        assert_eq!(crate::three_tier::admit_runtime(&three_tier_doc), Ok(true));
+        assert!(three_tier_doc["outbounds"].as_array().unwrap().iter().any(|outbound| {
+            outbound["tag"] == crate::three_tier::DIRECT
+                && outbound["bind_interface"] == "以太网"
+        }));
+    }
 }

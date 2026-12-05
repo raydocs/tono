@@ -17,20 +17,25 @@ const networkFailure =
   /unreachable|timed out|timeout|network|offline|\bdns\b|connection refused|connection reset/i
 
 const isDownloadTransport = (raw: string): boolean => raw.includes(DOWNLOAD_FAILED)
+const isOfferChanged = (raw: string): boolean =>
+  /selected update changed|check for updates again/i.test(raw)
 
-/** Anything except a marked download-phase transport failure stays blocked for this offer. */
-export const updateFailureSticks = (raw: string): boolean => !isDownloadTransport(raw)
+/** Anything except a marked download-phase transport failure or stale offer stays blocked for this offer. */
+export const updateFailureSticks = (raw: string): boolean =>
+  !isDownloadTransport(raw) && !isOfferChanged(raw)
 
 type UpdateMessageKey =
   | 'tono.update.needsAttention'
   | 'tono.update.signatureRefused'
   | 'tono.update.notNewer'
   | 'tono.update.network'
+  | 'tono.update.checkUnknown'
   | 'tono.update.refused'
 
 /** Human sentence key. The raw chain stays in technical details. */
 export const updateFailureMessageKey = (raw: string): UpdateMessageKey => {
   if (isDownloadTransport(raw)) return 'tono.update.network'
+  if (isOfferChanged(raw)) return 'tono.update.checkUnknown'
   if (needsAttention.test(raw)) return 'tono.update.needsAttention'
   if (signatureRefusal.test(raw)) return 'tono.update.signatureRefused'
   if (floorRefusal.test(raw)) return 'tono.update.notNewer'

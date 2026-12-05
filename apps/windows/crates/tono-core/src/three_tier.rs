@@ -75,12 +75,23 @@ pub fn cloud_exit_suffixes() -> Vec<&'static str> {
         .collect()
 }
 
+/// Windows adapter aliases are user-visible Unicode (`以太网`, `Ethernet (Realtek)`), so this
+/// matches `DirectPlan::validate_physical_interface` (no control characters, no surrounding
+/// whitespace, at most 256 UTF-16 units) instead of an ASCII grammar. The value is only ever
+/// a JSON string; the Service still proves it is an up hardware adapter by LUID.
 fn physical_interface_ok(interface: &str) -> bool {
-    !interface.is_empty() && interface.len() <= 128
-        && !interface.to_ascii_lowercase().starts_with("utun")
-        && !interface.to_ascii_lowercase().contains("tono")
-        && !interface.to_ascii_lowercase().contains("loopback")
-        && interface.chars().all(|c| c.is_ascii_alphanumeric() || " -_.{}".contains(c))
+    if interface.is_empty()
+        || interface.trim() != interface
+        || interface.encode_utf16().count() > 256
+        || interface.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let lowered = interface.to_lowercase();
+    !lowered.starts_with("utun")
+        && !lowered.contains("tono")
+        && !lowered.contains("loopback")
+        && !matches!(lowered.as_str(), "lo" | "lo0")
 }
 
 pub fn graph(home: &str, interface: &str, fake_range: &str) -> Result<Value, String> {
@@ -405,6 +416,29 @@ mod tests {
         }
         assert!(!rules.contains(&json!({"port": ENCRYPTED_DNS_PORTS.as_slice(), "action": "reject"})));
         assert!(!rules.contains(&json!({"network": ["udp", "icmp"], "port": STUN_UDP_PORTS.as_slice(), "action": "reject"})));
+    }
+
+    #[test]
+    fn localized_windows_interface_aliases_are_admitted_in_owned_graphs() {
+        for alias in ["以太网", "以太网 2", "Ethernet (Realtek)"] {
+            let ai_home = ai_home_graph("Tono-Home-Residential", alias, "198.18.128.0/20").unwrap();
+            assert_eq!(ai_home["direct_outbound"]["bind_interface"], alias);
+            let three_tier = graph("Tono-Home-Residential", alias, "198.18.128.0/20").unwrap();
+            assert_eq!(three_tier["direct_outbound"]["bind_interface"], alias);
+        }
+        let over_limit = "网".repeat(257);
+        for invalid in [
+            "",
+            " 以太网",
+            "以太网\n",
+            "Tono",
+            "Loopback",
+            "lo0",
+            "utun0",
+            over_limit.as_str(),
+        ] {
+            assert!(ai_home_graph("Tono-Home-Residential", invalid, "198.18.128.0/20").is_err());
+        }
     }
 
     fn home_before_x(rules: &[Value], home_host: &str, cloud_host: &str) -> bool {
