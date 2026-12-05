@@ -1,15 +1,15 @@
 {
-  "version": "0.0.88",
-  "notes": "# Tono 0.0.88\n\nSupports x64 Windows 10 22H2 / Windows 11.\n\n## Changes since 0.0.87\n\n- **Desktop version parity**: Aligns the Windows desktop version with macOS 0.0.88 (build 89); no Windows runtime changes since 0.0.87.",
-  "pub_date": "2026-11-26T08:28:57.000Z",
+  "version": "0.0.89",
+  "notes": "# Tono 0.0.89\n\nSupports x64 Windows 10 22H2 / Windows 11.\n\n## Changes since 0.0.88\n\n- **AI Home & Three-Tier localized network interface compatibility** (#1883): Allowed non-ASCII Windows adapter aliases (e.g. Chinese `以太网` / `WLAN`) when building `AI Home` and `three-tier` routing plans, alongside Service protocol rev `25` with an explicit minimum-Service-revision gate.\n- **Domestic health probe & Fake-IP DNS diagnostics** (#1883): Fixed `Variant::AiHome` domestic origin verification (`domestic_health_origin_routed_direct` ignores non-routing `resolve`/`sniff` actions) and added explicit Fake-IP DNS ownership diagnostics when direct probe timeouts occur under an owned graph.\n- **In-app updater & per-node Hysteria2 hints** (#1872, #1883): Re-checked cached update offers on modal open, prevented premature Install clicks and overlapping cancel transitions, fixed keyboard focus wrapping, clarified Windows protection notes, and added per-node Hysteria2 `down-mbps` Brutal hints.",
+  "pub_date": "2026-12-05T07:42:09.000Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUL0owYnF4Z3YvZmJwUTBGZUhOTlhjMU0yZ056dUVTdDh6amN6ajRXVlZxQUIybGtOTi9IOXJmNXZHQnR4b0Q4ZXZMK08zMzVBSEx5V0dTSlFLWm1jdS8zU1ZZU0JkYVFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NjgxNjg4CWZpbGU6VG9ub18wLjAuODhfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMC44OApsN0FQOUJrMS9hMkx1U0RPa21rSDZjS3V5cFR4ZncxWG9Celhic3RwM0ZQOXp3TDZLY000ckJUZDU0YVVWZjJNaEhTL0V0YmNkSkQzeGJ2cUdHL29CQT09Cg==",
-      "url": "https://releases.afk.ccwu.cc/download/Tono_0.0.88_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUL0owYnF4Z3YvZlNncGhNNVJyQktuUzAyWCtscUd5ajQ5QjlmaTBNSFVWbWM3Q3Zhd0s4UUwvZW14TkRhT3FiZThKaGxQNjQzMEg4cDlKMWNKQnZscGcvNUNVMnFzR3c0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDU2NDgxCWZpbGU6VG9ub18wLjAuODlfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMC44OQorZVQ0eHpzR1JZVHYyc0tvNlpwZ002ZEdWUCswOStycjFFT1diUG5TQVpjUG5UUmkrNW90WVhpbjlaZ2ZhaXBBcTJlNlMybDNiT0JTTldGME9mZWFBdz09Cg==",
+      "url": "https://releases.afk.ccwu.cc/download/Tono_0.0.89_x64-setup.exe"
     },
     "windows-x86_64-nsis": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUL0owYnF4Z3YvZmJwUTBGZUhOTlhjMU0yZ056dUVTdDh6amN6ajRXVlZxQUIybGtOTi9IOXJmNXZHQnR4b0Q4ZXZMK08zMzVBSEx5V0dTSlFLWm1jdS8zU1ZZU0JkYVFvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1NjgxNjg4CWZpbGU6VG9ub18wLjAuODhfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMC44OApsN0FQOUJrMS9hMkx1U0RPa21rSDZjS3V5cFR4ZncxWG9Celhic3RwM0ZQOXp3TDZLY000ckJUZDU0YVVWZjJNaEhTL0V0YmNkSkQzeGJ2cUdHL29CQT09Cg==",
-      "url": "https://releases.afk.ccwu.cc/download/Tono_0.0.88_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUL0owYnF4Z3YvZlNncGhNNVJyQktuUzAyWCtscUd5ajQ5QjlmaTBNSFVWbWM3Q3Zhd0s4UUwvZW14TkRhT3FiZThKaGxQNjQzMEg4cDlKMWNKQnZscGcvNUNVMnFzR3c0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDU2NDgxCWZpbGU6VG9ub18wLjAuODlfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMC44OQorZVQ0eHpzR1JZVHYyc0tvNlpwZ002ZEdWUCswOStycjFFT1diUG5TQVpjUG5UUmkrNW90WVhpbjlaZ2ZhaXBBcTJlNlMybDNiT0JTTldGME9mZWFBdz09Cg==",
+      "url": "https://releases.afk.ccwu.cc/download/Tono_0.0.89_x64-setup.exe"
     }
   }
 }
