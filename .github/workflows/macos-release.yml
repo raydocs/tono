@@ -295,17 +295,30 @@ jobs:
           set -euo pipefail
           skip=false
           if [ "$FORCE_FULL_TESTS" != true ]; then
-            if runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-gate.yml/runs?head_sha=$GITHUB_SHA&status=completed&per_page=20" 2>/dev/null); then
-              for run_id in $(printf '%s' "$runs" | jq -r '.workflow_runs[] | select(.conclusion == "success") | .id'); do
-                if jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" 2>/dev/null); then
-                  if printf '%s' "$jobs" | jq -e '.jobs[] | select(.name == "macos / unit-tests" and .conclusion == "success")' >/dev/null; then
-                    echo "Skipping redundant TonoTests: ci-gate run $run_id already passed 'macos / unit-tests' on exact commit $GITHUB_SHA."
-                    skip=true
-                    break
-                  fi
+            candidates=("$GITHUB_SHA")
+            parent2=$(git rev-parse --verify "${GITHUB_SHA}^2" 2>/dev/null || true)
+            if [ -n "$parent2" ]; then
+              if [ "$(git rev-parse "${GITHUB_SHA}^{tree}")" = "$(git rev-parse "${parent2}^{tree}")" ]; then
+                candidates+=("$parent2")
+              fi
+            fi
+            for sha in "${candidates[@]}"; do
+              for spec in "ci-gate.yml:macos / unit-tests" "macos-ci.yml:unit-tests"; do
+                wf=${spec%%:*}
+                job_name=${spec#*:}
+                if runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$sha&status=completed&per_page=20" 2>/dev/null); then
+                  for run_id in $(printf '%s' "$runs" | jq -r '.workflow_runs[] | select(.conclusion == "success") | .id'); do
+                    if jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" 2>/dev/null); then
+                      if printf '%s' "$jobs" | jq -e --arg jn "$job_name" '.jobs[] | select(.name == $jn and .conclusion == "success")' >/dev/null; then
+                        echo "Skipping redundant TonoTests: $wf run $run_id already passed '$job_name' on exact tree of $sha."
+                        skip=true
+                        break 3
+                      fi
+                    fi
+                  done
                 fi
               done
-            fi
+            done
           fi
           if [ "$skip" != true ]; then
             echo "Running full TonoTests XCTest target (force_full_tests=$FORCE_FULL_TESTS)."

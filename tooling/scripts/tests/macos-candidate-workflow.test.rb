@@ -258,5 +258,65 @@ Dir.mktmpdir('tono-ci-tests-') do |directory|
   abort 'force_full_tests must override ci-gate skip' unless run_lookup.call(green_pass, 'FORCE_FULL_TESTS' => 'true').include?('skip_xctest=false')
   skipped_unit = green_pass.sub('"conclusion":"success"}', '"conclusion":"skipped"}')
   abort 'skipped macos / unit-tests must not skip TonoTests' unless run_lookup.call(skipped_unit).include?('skip_xctest=false')
+  # Merge commit tests (real temp git repo)
+  git_run = lambda do |repo, *args|
+    out, st = Open3.capture2e('git', '-C', repo, *args)
+    abort "git #{args.join(' ')} failed:\n#{out}" unless st.success?
+    out.strip
+  end
+  ff_repo = File.join(directory, 'merge-same-tree')
+  FileUtils.mkdir_p(ff_repo)
+  git_run.call(ff_repo, 'init', '-b', 'main')
+  git_run.call(ff_repo, 'config', 'user.email', 'ci@example.com')
+  git_run.call(ff_repo, 'config', 'user.name', 'CI')
+  File.write(File.join(ff_repo, 'a.txt'), "v1\n")
+  git_run.call(ff_repo, 'add', 'a.txt')
+  git_run.call(ff_repo, 'commit', '-m', 'base')
+  git_run.call(ff_repo, 'checkout', '-b', 'pr')
+  File.write(File.join(ff_repo, 'a.txt'), "v2\n")
+  git_run.call(ff_repo, 'commit', '-am', 'pr change')
+  pr_sha = git_run.call(ff_repo, 'rev-parse', 'HEAD')
+  git_run.call(ff_repo, 'checkout', 'main')
+  git_run.call(ff_repo, 'merge', '--no-ff', 'pr', '-m', 'merge pr')
+  merge_same_sha = git_run.call(ff_repo, 'rev-parse', 'HEAD')
+  pr_only_stub = <<~SH
+    gh() {
+      case "$2" in
+        *workflows/ci-gate.yml/runs?head_sha=#{pr_sha}*) printf '{"workflow_runs":[{"id":456,"conclusion":"success"}]}' ;;
+        *actions/runs/456/jobs*) printf '{"jobs":[{"name":"macos / unit-tests","conclusion":"success"}]}' ;;
+        *workflows/*/runs*) printf '{"workflow_runs":[]}' ;;
+        *) return 1 ;;
+      esac
+    }
+  SH
+  File.write(out_file, '')
+  _, st = Open3.capture2e(base_env.merge('GITHUB_SHA' => merge_same_sha), '/bin/bash', '-c', pr_only_stub + "\n" + script, chdir: ff_repo)
+  abort 'merge-same-tree failed' unless st.success?
+  abort 'merge commit with exact tree matching PR head must set skip_xctest=true' unless File.read(out_file).include?('skip_xctest=true')
+
+  diff_repo = File.join(directory, 'merge-diff-tree')
+  FileUtils.mkdir_p(diff_repo)
+  git_run.call(diff_repo, 'init', '-b', 'main')
+  git_run.call(diff_repo, 'config', 'user.email', 'ci@example.com')
+  git_run.call(diff_repo, 'config', 'user.name', 'CI')
+  File.write(File.join(diff_repo, 'a.txt'), "v1\n")
+  git_run.call(diff_repo, 'add', 'a.txt')
+  git_run.call(diff_repo, 'commit', '-m', 'base')
+  git_run.call(diff_repo, 'checkout', '-b', 'pr2')
+  File.write(File.join(diff_repo, 'b.txt'), "pr2\n")
+  git_run.call(diff_repo, 'add', 'b.txt')
+  git_run.call(diff_repo, 'commit', '-m', 'pr2 change')
+  pr2_sha = git_run.call(diff_repo, 'rev-parse', 'HEAD')
+  git_run.call(diff_repo, 'checkout', 'main')
+  File.write(File.join(diff_repo, 'c.txt'), "main\n")
+  git_run.call(diff_repo, 'add', 'c.txt')
+  git_run.call(diff_repo, 'commit', '-m', 'main diverged')
+  git_run.call(diff_repo, 'merge', '--no-ff', 'pr2', '-m', 'merge diverged')
+  merge_diff_sha = git_run.call(diff_repo, 'rev-parse', 'HEAD')
+  pr2_stub = pr_only_stub.sub(pr_sha, pr2_sha)
+  File.write(out_file, '')
+  _, st = Open3.capture2e(base_env.merge('GITHUB_SHA' => merge_diff_sha), '/bin/bash', '-c', pr2_stub + "\n" + script, chdir: diff_repo)
+  abort 'merge-diff-tree failed' unless st.success?
+  abort 'diverged merge commit whose tree differs from PR head must fail closed to skip_xctest=false' unless File.read(out_file).include?('skip_xctest=false')
 end
 puts 'macOS release speedup guards: platform-scoped qualify and fail-closed ci-tests gate verified'
