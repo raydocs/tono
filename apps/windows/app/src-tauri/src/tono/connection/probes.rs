@@ -577,11 +577,15 @@ pub(super) fn tun_dns_proves_fake_ip(tun: Result<std::net::Ipv4Addr, &str>) -> b
 pub(super) const FAKE_IP_VERIFICATION_FAILED_PREFIX: &str = "fake-ip verification failed:";
 
 pub(super) fn fake_ip_verification_error(last: &str) -> String {
+    fake_ip_verification_error_for(last, "127.0.0.1")
+}
+
+pub(super) fn fake_ip_verification_error_for(last: &str, resolver: &str) -> String {
     let tun_dead = last.contains("TUN DNS:") || last.contains("loopback DNS:");
     let os_bypassed = last.contains("no fake-ip in") || last.contains("exceeded");
     if os_bypassed && !tun_dead {
         format!(
-            "{FAKE_IP_VERIFICATION_FAILED_PREFIX} {last}. Windows Encrypted DNS (DNS over HTTPS) may still be overriding 127.0.0.1. Turn Encrypted DNS off in Settings → Network & internet → Ethernet/Wi-Fi → DNS, then reconnect."
+            "{FAKE_IP_VERIFICATION_FAILED_PREFIX} {last}. Windows Encrypted DNS (DNS over HTTPS) may still be overriding {resolver}. Turn Encrypted DNS off in Settings → Network & internet → Ethernet/Wi-Fi → DNS, then reconnect."
         )
     } else {
         format!("{FAKE_IP_VERIFICATION_FAILED_PREFIX} {last}")
@@ -834,7 +838,7 @@ pub(super) async fn verify_owned_graph_windows_dns() -> Result<(), String> {
                 tokio::time::sleep(VERIFY_RETRY_INTERVAL).await;
             }
         }
-        return Err(fake_ip_verification_error(&last));
+        return Err(fake_ip_verification_error_for(&last, "198.18.0.2"));
     }
     #[cfg(not(windows))]
     {
@@ -889,32 +893,27 @@ pub(super) async fn verify_session_health(state: &TonoState) -> Result<Option<St
     result
 }
 
-/// A fresh App DNS + TLS flow into WinTUN, not an IPC liveness claim. Resolve
-/// only on protected DNS and pin that fake IP with the original TLS name; no
-/// proxy, physical DNS, redirects, certificate bypass or new privileged grant.
-/// A single unavailable domestic origin conservatively retains normal recovery.
-async fn verify_owned_graph_domestic_data_plane(
-    session_mode: crate::tono::state::DesktopSessionMode,
+pub(super) fn domestic_health_origin_routed_direct(
     variant: tono_core::three_tier::Variant,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     const HOST: &str = "www.jd.com";
     // Ask the same compiled graph used by the runtime/Service, rather than
     // maintaining another domain classification or expanding the snapshot.
-    let domestic = match variant {
+    match variant {
         tono_core::three_tier::Variant::ThreeTier => {
             let graph = tono_core::three_tier::graph(
                 "Tono-Home-Residential",
                 "Ethernet",
                 "198.18.128.0/20",
             )?;
-            graph["route"]["rules"].as_array().is_some_and(|rules| {
+            Ok(graph["route"]["rules"].as_array().is_some_and(|rules| {
                 rules.iter().any(|rule| {
                     rule["outbound"] == tono_core::three_tier::DIRECT
                         && rule["domain"]
                             .as_array()
                             .is_some_and(|hosts| hosts.iter().any(|host| host == HOST))
                 })
-            })
+            }))
         }
         tono_core::three_tier::Variant::AiHome => {
             let graph = tono_core::three_tier::ai_home_graph(
@@ -922,10 +921,12 @@ async fn verify_owned_graph_domestic_data_plane(
                 "Ethernet",
                 "198.18.128.0/20",
             )?;
-            graph["route"]["final"] == tono_core::three_tier::AI_HOME_DIRECT
+            Ok(graph["route"]["final"] == tono_core::three_tier::AI_HOME_DIRECT
                 && graph["route"]["rules"].as_array().is_some_and(|rules| {
+                    // Non-routing inspect/resolve rules carry no `outbound` and do not divert traffic.
                     !rules.iter().any(|rule| {
-                        rule["outbound"] != tono_core::three_tier::AI_HOME_DIRECT
+                        !matches!(rule["action"].as_str(), Some("resolve" | "sniff"))
+                            && rule["outbound"] != tono_core::three_tier::AI_HOME_DIRECT
                             && (rule["domain"]
                                 .as_array()
                                 .is_some_and(|hosts| hosts.iter().any(|host| host == HOST))
@@ -937,10 +938,21 @@ async fn verify_owned_graph_domestic_data_plane(
                                     })
                                 }))
                     })
-                })
+                }))
         }
-    };
-    if !domestic {
+    }
+}
+
+/// A fresh App DNS + TLS flow into WinTUN, not an IPC liveness claim. Resolve
+/// only on protected DNS and pin that fake IP with the original TLS name; no
+/// proxy, physical DNS, redirects, certificate bypass or new privileged grant.
+/// A single unavailable domestic origin conservatively retains normal recovery.
+async fn verify_owned_graph_domestic_data_plane(
+    session_mode: crate::tono::state::DesktopSessionMode,
+    variant: tono_core::three_tier::Variant,
+) -> Result<(), String> {
+    const HOST: &str = "www.jd.com";
+    if !domestic_health_origin_routed_direct(variant)? {
         return Err("domestic health origin is not routed direct by the compiled graph".into());
     }
     tokio::time::timeout(TUN_DATA_PLANE_TIMEOUT, async {
@@ -1227,5 +1239,23 @@ mod tests {
         let v6_leak = super::validate_owned_graph_claude_dns(&fake_probe, &fake_claude, &real_cloudflare_v6)
             .expect_err("any AAAA answer for claude.ai must fail closed");
         assert!(v6_leak.contains("Claude IPv6 anti-leak check failed"), "{v6_leak}");
+    }
+
+    #[test]
+    fn ai_home_and_three_tier_route_domestic_health_origin_direct() {
+        assert_eq!(
+            super::domestic_health_origin_routed_direct(tono_core::three_tier::Variant::AiHome),
+            Ok(true)
+        );
+        assert_eq!(
+            super::domestic_health_origin_routed_direct(tono_core::three_tier::Variant::ThreeTier),
+            Ok(true)
+        );
+        let owned_err = super::fake_ip_verification_error_for(
+            "Windows system DNS A query exceeded 5s",
+            "198.18.0.2",
+        );
+        assert!(owned_err.contains("198.18.0.2"), "{owned_err}");
+        assert!(!owned_err.contains("127.0.0.1"), "{owned_err}");
     }
 }

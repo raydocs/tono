@@ -144,7 +144,8 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
   const updateState = useUpdateState()
   const setUpdateState = useSetUpdateState()
 
-  const { updateInfo } = useUpdate()
+  const { updateInfo, checkUpdate, loading } = useUpdate()
+  const [installing, setInstalling] = useState(false)
 
   const [failedOffer, setFailedOffer] = useState<{
     manifestSha256: string
@@ -169,7 +170,12 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
   }, [downloaded, total])
 
   useImperativeHandle(ref, () => ({
-    open: () => setOpen(true),
+    open: () => {
+      setOpen(true)
+      if (!updateState) {
+        void Promise.resolve(checkUpdate?.()).catch(() => undefined)
+      }
+    },
     close: () => setOpen(false),
   }))
 
@@ -210,13 +216,21 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
     return updateInfo.body.toLowerCase().includes('break change')
   }, [updateInfo])
 
-  const handleCancel = () => {
-    // Cancel stops a download in flight instead of leaving it running unseen.
-    if (updateState) void cancelUpdateDownload().catch(() => false)
+  const handleCancel = async () => {
+    if (updateState) {
+      if (installing) return
+      // Cancel stops a download in flight instead of leaving it running unseen.
+      const cancelled = await Promise.resolve(cancelUpdateDownload()).catch(
+        () => false,
+      )
+      if (!cancelled) return
+    }
     setOpen(false)
   }
 
-  const cancelFromKeyboard = useEffectEvent(handleCancel)
+  const cancelFromKeyboard = useEffectEvent(() => {
+    void handleCancel()
+  })
 
   useEffect(() => {
     if (!open) return undefined
@@ -240,7 +254,10 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
       if (!panel.contains(document.activeElement)) {
         event.preventDefault()
         ;(event.shiftKey ? last : first).focus()
-      } else if (event.shiftKey && document.activeElement === first) {
+      } else if (
+        event.shiftKey &&
+        (document.activeElement === first || document.activeElement === panel)
+      ) {
         event.preventDefault()
         last.focus()
       } else if (!event.shiftKey && document.activeElement === last) {
@@ -256,12 +273,13 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
   }, [open])
 
   const onUpdate = useLockFn(async () => {
-    if (!updateInfo || blocked) return
+    if (!updateInfo || blocked || loading) return
     if (breakChangeFlag) {
       showNotice.error('settings.modals.update.messages.breakChangeError')
       return
     }
     if (updateState) return
+    setInstalling(false)
     setUpdateState(true)
     setDownloaded(0)
     setTotal(0)
@@ -286,9 +304,12 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
         })
       }
 
-      if (event.event === 'Finished' && totalRef.current === 0) {
-        totalRef.current = downloadedRef.current
-        setTotal(downloadedRef.current)
+      if (event.event === 'Finished') {
+        setInstalling(true)
+        if (totalRef.current === 0) {
+          totalRef.current = downloadedRef.current
+          setTotal(downloadedRef.current)
+        }
       }
     }
 
@@ -302,6 +323,9 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
       // Only a marked download-phase transport failure keeps Update now.
       // Needs-attention and a Service refusal stay blocked for this manifest.
       const described = describeUpdateFailure(err, t)
+      if (!described.sticks) {
+        void Promise.resolve(checkUpdate?.()).catch(() => undefined)
+      }
       setFailedOffer({
         manifestSha256: updateInfo.manifestSha256,
         message: described.message,
@@ -309,6 +333,7 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
         sticks: described.sticks,
       })
     } finally {
+      setInstalling(false)
       setUpdateState(false)
       setDownloaded(0)
       setTotal(0)
@@ -331,7 +356,8 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
         className="tono-update-scrim"
         tabIndex={-1}
         aria-hidden="true"
-        onClick={handleCancel}
+        disabled={updateState && installing}
+        onClick={() => void handleCancel()}
       />
       <div
         ref={panelRef}
@@ -374,7 +400,8 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
               className="tono-update-close-btn"
               aria-label={t('shared.actions.close')}
               title={t('shared.actions.close')}
-              onClick={handleCancel}
+              disabled={updateState && installing}
+              onClick={() => void handleCancel()}
             >
               <TonoIcon name="close" size={14} />
             </button>
@@ -430,7 +457,11 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
         {updateState && (
           <div className="tono-update-progress">
             <div className="tono-update-progress-head">
-              <span>{t('tono.update.downloading')}</span>
+              <span>
+                {installing
+                  ? t('tono.update.preparing')
+                  : t('tono.update.downloading')}
+              </span>
               <span
                 className="tono-update-progress-meta"
                 style={{ fontFamily: TONO_MONO_STACK }}
@@ -463,7 +494,8 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
           <button
             type="button"
             className="tono-update-btn-secondary"
-            onClick={handleCancel}
+            disabled={updateState && installing}
+            onClick={() => void handleCancel()}
           >
             {updateState
               ? t('shared.actions.cancel')
@@ -473,8 +505,11 @@ export function UpdateViewer({ ref }: { ref?: Ref<DialogRef> }) {
             <button
               type="button"
               className="tono-update-btn-primary"
+              disabled={!updateInfo || Boolean(loading)}
               aria-busy={updateState || undefined}
-              aria-disabled={updateState || undefined}
+              aria-disabled={
+                !updateInfo || updateState || Boolean(loading) || undefined
+              }
               onClick={() => void onUpdate()}
             >
               {t('settings.modals.update.actions.update')}

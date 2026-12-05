@@ -386,7 +386,8 @@ fn unicode_interface_service_refusal_message(mode_label: &str, probe: &ServiceSi
             "could not confirm that the Tono Service supports this network adapter name ({detail}); try connecting again"
         ),
         ServiceSingBoxProbe::Supported { .. } | ServiceSingBoxProbe::TooOld => format!(
-            "this Tono Service cannot run {mode_label} on this network adapter name; install the current service before connecting"
+            "{}: this Tono Service cannot run {mode_label} on this network adapter name; install the current service before connecting",
+            super::failure::SERVICE_TOO_OLD_PREFIX
         ),
     }
 }
@@ -435,7 +436,11 @@ mod tests {
             "AI Home",
             &ServiceSingBoxProbe::Supported { ai_home: true, unicode_interface: false },
         );
+        assert!(old.starts_with(super::super::failure::SERVICE_TOO_OLD_PREFIX));
         assert!(old.contains("install the current service") && old.contains("AI Home"));
+        let stamped = tono_core::stamp_connect_failure(&old);
+        assert!(stamped.starts_with(super::super::failure::SERVICE_TOO_OLD_PREFIX));
+        assert!(!stamped.contains("TONO_CONNECT_TCP"));
         assert!(
             unicode_interface_service_refusal_message(
                 "AI Home",

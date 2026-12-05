@@ -69,6 +69,13 @@ describe('update failure copy', () => {
     )
     expect(otherOwner.message).toBe('tono.update.refused')
     expect(otherOwner.sticks).toBe(true)
+
+    const offerChanged = describeUpdateFailure(
+      new Error('Protected update stopped: selected update changed; check again'),
+      t,
+    )
+    expect(offerChanged.message).toBe('tono.update.checkUnknown')
+    expect(offerChanged.sticks).toBe(false)
     expect(en.update.refused).not.toMatch(/protection is unchanged/i)
     expect(zh.update.refused).not.toContain('网络保护没有变化')
 
