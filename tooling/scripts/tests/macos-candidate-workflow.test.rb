@@ -217,3 +217,106 @@ Dir.mktmpdir('tono-appcast-failure-test-') do |directory|
 end
 abort 'release URL must use the publisher default download host' unless File.read(File.join(root, '.github/workflows/macos-release.yml')).include?('enclosure_url=https://releases.afk.ccwu.cc/download/')
 puts 'macOS appcast pipeline: success and failure exit codes propagate; canonical download host'
+
+# Release speedup guards: branch runs before platform-scoped qualify, and ci-tests skips TonoTests only on an exact-SHA green ci-gate run with macos / unit-tests success.
+qualify_job = workflow.fetch('jobs').fetch('qualify')
+abort 'branch must gate qualify so bad refs fail before provisioning runners' unless Array(qualify_job['needs']).include?('branch') && !workflow.fetch('jobs').fetch('branch').key?('needs')
+abort 'macos-release must scope qualification to platform: macos' unless qualify_job.dig('with', 'platform') == 'macos'
+abort 'qualify macos must run sing-box-input and macos-policy while skipping windows jobs' unless qualification.dig('jobs', 'sing-box-input', 'if') == "inputs.platform != 'windows'" && qualification.dig('jobs', 'windows-core', 'if') == "inputs.platform != 'macos'"
+ci_tests_step = build_steps.find { |step| step['id'] == 'ci-tests' }
+abort 'ci-tests lookup step is missing' unless ci_tests_step
+xctest_step = build_steps.find { |step| step['name'] == 'TonoTests XCTest target' }
+abort 'TonoTests XCTest target must gate on ci-tests output' unless xctest_step['if'] == "steps.ci-tests.outputs.skip_xctest != 'true'"
+Dir.mktmpdir('tono-ci-tests-') do |directory|
+  out_file = File.join(directory, 'github_output')
+  script = ci_tests_step.fetch('run')
+  base_env = {
+    'GITHUB_OUTPUT' => out_file,
+    'GITHUB_REPOSITORY' => 'raydocs/tono',
+    'GITHUB_SHA' => source,
+    'GH_TOKEN' => 'fixture-token',
+    'FORCE_FULL_TESTS' => 'false',
+  }
+  run_lookup = lambda do |stub_body, extra_env = {}|
+    File.write(out_file, '')
+    _, st = Open3.capture2e(base_env.merge(extra_env), '/bin/bash', '-c', stub_body + "\n" + script)
+    abort "ci-tests lookup failed unexpectedly: #{st}" unless st.success?
+    File.read(out_file)
+  end
+  api_fail = 'gh() { return 1; }'
+  abort 'API error must fail closed to skip_xctest=false' unless run_lookup.call(api_fail).include?('skip_xctest=false')
+  green_pass = <<~'SH'
+    gh() {
+      case "$2" in
+        *workflows/ci-gate.yml/runs*) printf '{"workflow_runs":[{"id":123,"conclusion":"success"}]}' ;;
+        *actions/runs/123/jobs*) printf '{"jobs":[{"name":"macos / unit-tests","conclusion":"success"}]}' ;;
+        *) return 1 ;;
+      esac
+    }
+  SH
+  abort 'exact green ci-gate must set skip_xctest=true' unless run_lookup.call(green_pass).include?('skip_xctest=true')
+  abort 'force_full_tests must override ci-gate skip' unless run_lookup.call(green_pass, 'FORCE_FULL_TESTS' => 'true').include?('skip_xctest=false')
+  skipped_unit = green_pass.sub('"conclusion":"success"}', '"conclusion":"skipped"}')
+  abort 'skipped macos / unit-tests must not skip TonoTests' unless run_lookup.call(skipped_unit).include?('skip_xctest=false')
+  # Merge commit tests (real temp git repo)
+  git_run = lambda do |repo, *args|
+    out, st = Open3.capture2e('git', '-C', repo, *args)
+    abort "git #{args.join(' ')} failed:\n#{out}" unless st.success?
+    out.strip
+  end
+  ff_repo = File.join(directory, 'merge-same-tree')
+  FileUtils.mkdir_p(ff_repo)
+  git_run.call(ff_repo, 'init', '-b', 'main')
+  git_run.call(ff_repo, 'config', 'user.email', 'ci@example.com')
+  git_run.call(ff_repo, 'config', 'user.name', 'CI')
+  File.write(File.join(ff_repo, 'a.txt'), "v1\n")
+  git_run.call(ff_repo, 'add', 'a.txt')
+  git_run.call(ff_repo, 'commit', '-m', 'base')
+  git_run.call(ff_repo, 'checkout', '-b', 'pr')
+  File.write(File.join(ff_repo, 'a.txt'), "v2\n")
+  git_run.call(ff_repo, 'commit', '-am', 'pr change')
+  pr_sha = git_run.call(ff_repo, 'rev-parse', 'HEAD')
+  git_run.call(ff_repo, 'checkout', 'main')
+  git_run.call(ff_repo, 'merge', '--no-ff', 'pr', '-m', 'merge pr')
+  merge_same_sha = git_run.call(ff_repo, 'rev-parse', 'HEAD')
+  pr_only_stub = <<~SH
+    gh() {
+      case "$2" in
+        *workflows/ci-gate.yml/runs?head_sha=#{pr_sha}*) printf '{"workflow_runs":[{"id":456,"conclusion":"success"}]}' ;;
+        *actions/runs/456/jobs*) printf '{"jobs":[{"name":"macos / unit-tests","conclusion":"success"}]}' ;;
+        *workflows/*/runs*) printf '{"workflow_runs":[]}' ;;
+        *) return 1 ;;
+      esac
+    }
+  SH
+  File.write(out_file, '')
+  _, st = Open3.capture2e(base_env.merge('GITHUB_SHA' => merge_same_sha), '/bin/bash', '-c', pr_only_stub + "\n" + script, chdir: ff_repo)
+  abort 'merge-same-tree failed' unless st.success?
+  abort 'merge commit with exact tree matching PR head must set skip_xctest=true' unless File.read(out_file).include?('skip_xctest=true')
+
+  diff_repo = File.join(directory, 'merge-diff-tree')
+  FileUtils.mkdir_p(diff_repo)
+  git_run.call(diff_repo, 'init', '-b', 'main')
+  git_run.call(diff_repo, 'config', 'user.email', 'ci@example.com')
+  git_run.call(diff_repo, 'config', 'user.name', 'CI')
+  File.write(File.join(diff_repo, 'a.txt'), "v1\n")
+  git_run.call(diff_repo, 'add', 'a.txt')
+  git_run.call(diff_repo, 'commit', '-m', 'base')
+  git_run.call(diff_repo, 'checkout', '-b', 'pr2')
+  File.write(File.join(diff_repo, 'b.txt'), "pr2\n")
+  git_run.call(diff_repo, 'add', 'b.txt')
+  git_run.call(diff_repo, 'commit', '-m', 'pr2 change')
+  pr2_sha = git_run.call(diff_repo, 'rev-parse', 'HEAD')
+  git_run.call(diff_repo, 'checkout', 'main')
+  File.write(File.join(diff_repo, 'c.txt'), "main\n")
+  git_run.call(diff_repo, 'add', 'c.txt')
+  git_run.call(diff_repo, 'commit', '-m', 'main diverged')
+  git_run.call(diff_repo, 'merge', '--no-ff', 'pr2', '-m', 'merge diverged')
+  merge_diff_sha = git_run.call(diff_repo, 'rev-parse', 'HEAD')
+  pr2_stub = pr_only_stub.sub(pr_sha, pr2_sha)
+  File.write(out_file, '')
+  _, st = Open3.capture2e(base_env.merge('GITHUB_SHA' => merge_diff_sha), '/bin/bash', '-c', pr2_stub + "\n" + script, chdir: diff_repo)
+  abort 'merge-diff-tree failed' unless st.success?
+  abort 'diverged merge commit whose tree differs from PR head must fail closed to skip_xctest=false' unless File.read(out_file).include?('skip_xctest=false')
+end
+puts 'macOS release speedup guards: platform-scoped qualify and fail-closed ci-tests gate verified'

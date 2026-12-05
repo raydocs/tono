@@ -51,6 +51,11 @@ on:
         description: v1 installed floor, required unless candidate_only; must match the paired Windows build (positive safe integer)
         required: false
         type: string
+      force_full_tests:
+        description: Re-run TonoTests even when ci-gate already passed macOS unit-tests on this exact commit
+        required: false
+        default: false
+        type: boolean
   # No tag-push trigger: a tag build has no update_release_sequence input, so its bytes
   # carry no installed floor and every later v1 update would refuse them. Creating the
   # tono-macos-<version>-build<N> release at publish time must not start a build.
@@ -69,16 +74,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  qualify:
-    uses: ./.github/workflows/release-qualification.yml
-
   # A job-level `if:` on the branch is a guard that cannot fail. GitHub records a
   # skipped job as a success, so dispatching this workflow from the wrong ref
   # produced a green run that had built and released nothing — the same shape
   # that once left the Windows channel unadvanced for days while every run
   # reported success. This job carries no condition, so a wrong ref goes red.
   branch:
-    needs: qualify
     # Plain shell: it needs no Mac, and a macos-26 runner can take an hour to arrive
     # (run 39699940479 queued this job for 52 minutes) before the build may start.
     runs-on: ubuntu-24.04
@@ -118,12 +119,21 @@ jobs:
           fi
           echo "running from $GITHUB_REF"
 
+  qualify:
+    needs: branch
+    uses: ./.github/workflows/release-qualification.yml
+    with:
+      platform: macos
+
   build:
     # Manual releases belong to the macOS release line; the ancestry check below
     # proves the dispatched commit is on that line.
-    # branch waits for qualify, which already uploads the verified immutable Core.
-    # Consume those same bytes rather than conflicting with its artifact name.
-    needs: branch
+    # qualify uploads the verified immutable Core for platform=macos; consume those
+    # same bytes rather than conflicting with its artifact name.
+    needs: [branch, qualify]
+    permissions:
+      contents: read
+      actions: read
     runs-on: macos-26
     timeout-minutes: 90
     outputs:
@@ -276,13 +286,47 @@ jobs:
       - name: Subscription URL policy
         run: tooling/scripts/test-subscription-url-policy.sh
 
-      - name: Multi-exit policy
-        run: tooling/scripts/test-multi-exit-policy.sh "$GITHUB_WORKSPACE/tooling/scripts/tests/fixtures/multi-vless-reality.yaml"
-
-      - name: macOS incident regressions
-        run: tooling/scripts/test-macos-incident-regressions.sh
+      - name: Check whether ci-gate already passed macOS unit-tests on this commit
+        id: ci-tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_FULL_TESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.force_full_tests }}
+        run: |
+          set -euo pipefail
+          skip=false
+          if [ "$FORCE_FULL_TESTS" != true ]; then
+            candidates=("$GITHUB_SHA")
+            parent2=$(git rev-parse --verify "${GITHUB_SHA}^2" 2>/dev/null || true)
+            if [ -n "$parent2" ]; then
+              if [ "$(git rev-parse "${GITHUB_SHA}^{tree}")" = "$(git rev-parse "${parent2}^{tree}")" ]; then
+                candidates+=("$parent2")
+              fi
+            fi
+            for sha in "${candidates[@]}"; do
+              for spec in "ci-gate.yml:macos / unit-tests" "macos-ci.yml:unit-tests"; do
+                wf=${spec%%:*}
+                job_name=${spec#*:}
+                if runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$sha&status=completed&per_page=20" 2>/dev/null); then
+                  for run_id in $(printf '%s' "$runs" | jq -r '.workflow_runs[] | select(.conclusion == "success") | .id'); do
+                    if jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?per_page=100" 2>/dev/null); then
+                      if printf '%s' "$jobs" | jq -e --arg jn "$job_name" '.jobs[] | select(.name == $jn and .conclusion == "success")' >/dev/null; then
+                        echo "Skipping redundant TonoTests: $wf run $run_id already passed '$job_name' on exact tree of $sha."
+                        skip=true
+                        break 3
+                      fi
+                    fi
+                  done
+                fi
+              done
+            done
+          fi
+          if [ "$skip" != true ]; then
+            echo "Running full TonoTests XCTest target (force_full_tests=$FORCE_FULL_TESTS)."
+          fi
+          echo "skip_xctest=$skip" >> "$GITHUB_OUTPUT"
 
       - name: TonoTests XCTest target
+        if: steps.ci-tests.outputs.skip_xctest != 'true'
         # Same hosted-window acceptance as macos-ci.yml: the sea render fixtures fail
         # closed without this flag (run 37651992656 lost the 7502 candidate to it).
         env:
