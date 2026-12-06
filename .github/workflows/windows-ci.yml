@@ -154,7 +154,7 @@ jobs:
         # cannot detect drift in the vendored crate's independent lockfile.
         run: cargo fetch --locked --manifest-path apps/windows/vendor/kode-bridge/Cargo.toml
 
-      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: nextest
 
@@ -207,7 +207,7 @@ jobs:
 
       # Prebuilt binary. `cargo install cargo-llvm-cov` compiled from source on
       # every run (setup ~64–73s vs ~24s of coverage work).
-      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-llvm-cov@0.9.1
 
@@ -244,7 +244,7 @@ jobs:
         with:
           version: 11.26.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
           cache: pnpm
@@ -343,7 +343,7 @@ jobs:
         with:
           version: 11.26.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
           cache: pnpm
