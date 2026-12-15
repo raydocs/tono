@@ -23,6 +23,7 @@ not run on persistent home machines or receive publication/signing secrets.
 |---|---|
 | macOS | `apps/macos/Tono.xcodeproj`; use hosted CI or an explicitly approved native development machine, with the SDK required by `.github/workflows/macos-ci.yml`. |
 | Windows | [Platform development](apps/windows/README.md#development) and [app checks](apps/windows/app/CONTRIBUTING.md). Preserve separate App, Service and portable-core workspaces. |
+| Rust package development | From `apps/windows/app`, `pnpm dev:rust test kode-bridge` or `pnpm dev:rust build tono-core`. See [host selection and Cargo fallback](docs/BUILD_AND_TEST.md#rust-package-development). |
 | Windows frontend only | In `apps/windows/app`, use `pnpm web:dev`, not `pnpm dev` (which starts native Tauri development). Browser preview is not IPC/Service qualification. |
 | Ops console | [Console README](services/ops-console/README.md); use fixtures and an isolated port. |
 | Control plane | [Worker README](services/control-plane/README.md); local checks alone do not authorize production deploy or remote migrations; the conditions in [AGENTS.md](AGENTS.md) do. |
