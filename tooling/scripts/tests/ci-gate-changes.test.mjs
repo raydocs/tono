@@ -43,6 +43,8 @@ const WINDOWS_PATHS = [
   '.github/workflows/desktop-update-candidate.yml',
   'tooling/scripts/desktop-update-v1.mjs',
   'tooling/scripts/tests/desktop-update-v1.test.mjs',
+  'tooling/scripts/rust-dev.py',
+  'tooling/scripts/tests/test_rust_dev.py',
   'tooling/scripts/test-windows-candidate-install.ps1',
   'tooling/scripts/tests/windows-ci-paths.test.cjs',
   'tooling/scripts/test-windows-qa.ps1',

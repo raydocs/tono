@@ -71,6 +71,62 @@ they never build or run tests, change the default toolchain, or relax lockfile
 verification. Native builds still use the execution lanes above. Existing caches
 are retained. Run task preparation from the repository root in a login shell.
 
+## Rust package development
+
+On a prepared build host, use Python 3.11+ and rustup with the toolchain in
+`apps/windows/app/rust-toolchain.toml`. From the repository root:
+
+```sh
+python tooling/scripts/rust-dev.py build tono-core
+python tooling/scripts/rust-dev.py test tono-core
+python tooling/scripts/rust-dev.py test tono-core --cargo
+```
+
+From `apps/windows/app`, `pnpm dev:rust test tono-core` runs the same entry.
+Only native Linux x86_64 glibc `tono-core` on Rust 1.99.0 defaults to Subrosa.
+`tono-limiter`, `kode-bridge`, Windows, other hosts, toolchain changes and
+`CARGO_BUILD_TARGET` use Cargo. `--cargo` bypasses Subrosa entirely. `--sr`
+is an explicit comparison on x64 Linux glibc or Windows MSVC. A failed install,
+build or test stops the command. No automatic retry hides a failure.
+
+Both tools use the owning `Cargo.toml` and `Cargo.lock` with `--locked`.
+Keep the Cargo files authoritative. Do not run `sr import`. Trial mode reports
+unsupported settings; the comparison covers only default-feature dev builds
+and package tests. `sr test --verify-reuse --no-capture` reruns cached passes.
+Keep Tauri and service development, other packages, explicit targets, cross
+builds, release packaging, full suites and required CI on their existing
+Cargo/nextest paths.
+
+First use downloads [sr 0.2.0](https://github.com/rebasedinc/subrosa/releases/tag/subrosa-v0.2.0)
+with curl. OpenSSH `ssh-keygen -Y verify` checks the official Ed25519 signature
+over the computed archive checksum before extraction. The entry pins the
+executable digest and release revision, rechecking the digest under
+`~/.cache/tono` on reuse. It never runs a global `sr` or modifies PATH.
+The Windows archive signature is not Authenticode.
+
+### Why only one package switched
+
+[First run](https://github.com/raydocs/tono/actions/runs/49451956193) and
+[two Linux repeats](https://github.com/raydocs/tono/actions/runs/49452377522):
+seconds, Cargo / sr, x64 GitHub runners, Rust 1.99.0 after `cargo fetch --locked`.
+Linux core and bridge show per-tool medians of three fresh jobs (sr first in
+round two); other rows are single screening runs. A slower phase blocks the
+default. Times exclude CLI installation. The edit added a function and a test
+in the disposable checkout. A second detached worktree built unchanged HEAD.
+
+| Host / package | Cold | Warm | Edit | Second tree | Test | Retest | Matching passes incl. probe |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ubuntu 24.04 core | 11.966 / 11.814 | .045 / .022 | 2.986 / 2.951 | 12.071 / .091 | 12.371 / 9.290 | 3.584 / 2.814 | 407 |
+| Ubuntu 24.04 bridge | 14.715 / 15.185 | .090 / .109 | 1.176 / 1.065 | 14.541 / .176 | 19.714 / 21.638 | 1.297 / 1.149 | 26 |
+| Ubuntu 24.04 limiter | .164 / 9.584 | .124 / .058 | .146 / .048 | .157 / .738 | .686 / .352 | .145 / .066 | 8 |
+| Windows 2025 core | 21.812 / 43.844 | .110 / .062 | 4.781 / 4.828 | 20.985 / .250 | 15.359 / 16.016 | 4.656 / 4.672 | 380 |
+| Windows 2025 bridge | 25.547 / 50.063 | .156 / .062 | 1.672 / 1.656 | 25.094 / .328 | 32.719 / 48.469 | 1.500 / 1.250 | 30 |
+| Windows 2025 limiter | .328 / 10.391 | .219 / .140 | .297 / .172 | .328 / 1.328 | 2.969 / 2.219 | .265 / .188 | 8 |
+
+Both Linux repeats restored the original source and matched all 406 core and
+25 bridge passing test names. Individual runs vary: the first Linux core warm
+build took .072 / .142 seconds. The median does not guarantee every run wins.
+
 ## Reproducible hosted CI, not floating OS upgrades
 
 `macos-latest` and `windows-latest` migrate to newer GitHub images over time.
