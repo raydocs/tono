@@ -27,5 +27,11 @@ for phase,path in [('cold',a),('warm',a),('edit',a),('second',b),('test',a),('re
     if phase=='edit':
         with (a/crate/'src/lib.rs').open('a') as f:
             f.write('\n/// Build probe.\npub fn sr_probe() -> u32 { 42 }\n#[test] fn sr_probe_test() { assert_eq!(sr_probe(),42); }\n')
-    x,y=[run(path,phase,tool,'test' if phase in ('test','repeat') else 'build') for tool in ('cargo',sr)]
-    if x is not None: print('PARITY',bool(x) and x==y,'probe', 'sr_probe_test' in y)
+    x,y=[run(path,phase,tool,'test' if phase in ('test','repeat') else 'build') for tool in ((sr,'cargo') if sys.argv[2]=='2' else ('cargo',sr))]
+    if x is not None:
+        print('PARITY',bool(x) and x==y,'probe', 'sr_probe_test' in y)
+        assert x==y and 'sr_probe_test' in y
+subprocess.run(['git','restore',crate+'/src/lib.rs'],cwd=a,check=True)
+x,y=[run(a,'clean',tool,'test') for tool in ('cargo',sr)]
+print('CLEAN',len(x),x==y)
+assert x and x==y and 'sr_probe_test' not in x

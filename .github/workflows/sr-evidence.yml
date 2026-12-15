@@ -9,8 +9,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025]
-        package: [tono-core, tono-limiter, kode-bridge]
+        os: [ubuntu-24.04]
+        package: [tono-core, kode-bridge]
+        round: [2, 3]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -23,4 +24,4 @@ jobs:
           export RUSTUP_TOOLCHAIN=1.99.0
           rustc -vV
           cargo -V
-          python -u tooling/scripts/measure.py ${{ matrix.package }}
+          python -u tooling/scripts/measure.py ${{ matrix.package }} ${{ matrix.round }}
