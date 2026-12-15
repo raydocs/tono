@@ -1,0 +1,26 @@
+name: sr-evidence
+on:
+  push:
+    branches: [wip/sr-evidence]
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        package: [tono-core, tono-limiter, kode-bridge]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.99.0
+          rustc -vV
+          cargo -V
+          python -u tooling/scripts/measure.py ${{ matrix.package }}
