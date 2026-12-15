@@ -6,13 +6,7 @@ permissions:
   contents: read
 jobs:
   measure:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04]
-        package: [tono-core, kode-bridge]
-        round: [2, 3]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -24,4 +18,15 @@ jobs:
           export RUSTUP_TOOLCHAIN=1.99.0
           rustc -vV
           cargo -V
-          python -u tooling/scripts/measure.py ${{ matrix.package }} ${{ matrix.round }}
+          python tooling/scripts/rust-dev.py build tono-core
+          python tooling/scripts/rust-dev.py test tono-core 2>&1 | tee /tmp/sr.log
+          python tooling/scripts/rust-dev.py test tono-core --cargo 2>&1 | tee /tmp/cargo.log
+          for tool in sr cargo; do
+            grep -o 'test .* \.\.\. ok$' /tmp/$tool.log | sort > /tmp/$tool.names
+          done
+          wc -l /tmp/*.names
+          diff /tmp/{cargo,sr}.names
+          git diff --exit-code
+          echo '#[test] fn stale_probe() { panic!("changed source reached"); }' >> apps/windows/crates/tono-core/src/lib.rs
+          if python tooling/scripts/rust-dev.py test tono-core > /tmp/failure 2>&1; then exit 1; fi
+          grep 'changed source reached' /tmp/failure
