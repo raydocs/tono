@@ -1,28 +1,26 @@
-//! Choose the core before StartClash arms WFP.
+//! Compile the sing-box document before StartClash arms WFP.
 //!
-//! sing-box is the default. Mihomo runs when this device asked for it, or when
-//! the sing-box image is missing or unauthenticated and protection is not armed.
-//! A Service that cannot run sing-box is a refusal, not a swap.
+//! sing-box is the only core. A missing or unauthenticated image, or a Service that cannot
+//! run sing-box, refuses the connect with its reason. Nothing else is started instead.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tono_core::{
     CatalogRouting,
-    config::{self, RuntimePorts, build_owned_runtime_with_ports},
+    config::{self, RuntimePorts},
     node::ValidatedNode,
     sing_box::{
-        CoreChoice, CoreSelection, RuntimeInput, SingBoxBinaryProof, build_runtime, preferred_core,
-        prove_sing_box_binary, resolve, sing_box_pin_from_env_or_file,
+        CoreAdmission, RuntimeInput, SingBoxBinaryProof, admit_core, build_runtime, prove_sing_box_binary,
+        sing_box_pin_from_env_or_file,
     },
 };
-use tono_logging::{Type, logging};
 use tono_service_protocol::ProtocolInfo;
 
 use super::failure::StageFailure;
-use crate::{tono::state::TonoState, utils::dirs};
+use crate::tono::state::TonoState;
 
-/// The App's proof of the bundled sing-box image for one start. It only chooses the core:
+/// The App's proof of the bundled sing-box image for one start. It only admits the start:
 /// the Service hashes the image and checks its signature again inside StartClash.
 pub(super) struct SingBoxImage {
     binary: PathBuf,
@@ -32,8 +30,8 @@ pub(super) struct SingBoxImage {
 /// A whole-file SHA-256 of a ~35 MB image, so it is measured on a blocking thread. A worker
 /// that panicked or was cancelled authenticated nothing. The read itself has no deadline of
 /// its own, as before; the connect transaction's does apply.
-pub(super) async fn prove_sing_box_image(mihomo_path: &Path) -> SingBoxImage {
-    let binary = sing_box_binary(mihomo_path);
+pub(super) async fn prove_sing_box_image(core_path: &Path) -> SingBoxImage {
+    let binary = sing_box_binary(core_path);
     let measured = binary.clone();
     let proof = tokio::task::spawn_blocking(move || {
         let pin = sing_box_pin_from_env_or_file(&measured.with_file_name("sing-box-sha256.txt"));
@@ -47,27 +45,23 @@ pub(super) async fn prove_sing_box_image(mihomo_path: &Path) -> SingBoxImage {
 pub(super) struct PreparedCore {
     pub document: String,
     pub core_path: PathBuf,
-    pub sing_box: bool,
 }
 
 pub(super) async fn prepare_owned_core(
     state: &Arc<TonoState>,
-    protection_armed: bool,
     nodes: &[ValidatedNode],
     selected: &str,
     routing: Option<&CatalogRouting>,
     secret: &str,
     ports: RuntimePorts,
-    mihomo_path: &Path,
+    core_path: &Path,
     image: Option<SingBoxImage>,
     owned_graph: Option<(tono_core::three_tier::Variant, &str)>,
 ) -> Result<PreparedCore, StageFailure> {
-    let installation_id = state.lock().await.installation_id.clone();
-    let preferred = preferred_core(&preference_path(), &installation_id);
     // A proof taken ahead of this stage counts only for the image this start will run.
     let SingBoxImage { binary, proof } = match image {
-        Some(image) if image.binary == sing_box_binary(mihomo_path) => image,
-        _ => prove_sing_box_image(mihomo_path).await,
+        Some(image) if image.binary == sing_box_binary(core_path) => image,
+        _ => prove_sing_box_image(core_path).await,
     };
     let service_probe = probe_service_sing_box().await;
     let service_can_run = matches!(service_probe, ServiceSingBoxProbe::Supported { .. });
@@ -79,26 +73,21 @@ pub(super) async fn prepare_owned_core(
         service_probe,
         ServiceSingBoxProbe::Supported { unicode_interface: true, .. }
     );
-    let home_proxy = routing.and_then(|routing| routing.home_proxy.as_deref());
-    let home_socks5 = routing.and_then(|routing| routing.home_socks5.as_ref());
+    match admit_core(proof, service_can_run) {
+        CoreAdmission::Run => {}
+        CoreAdmission::ImageMissing => return Err(StageFailure::error(IMAGE_MISSING_MESSAGE)),
+        CoreAdmission::ImageUnauthenticated => {
+            return Err(StageFailure::error(IMAGE_UNAUTHENTICATED_MESSAGE));
+        }
+        CoreAdmission::ServiceRefusesSingBox => {
+            return Err(StageFailure::error(service_refusal_message(&service_probe)));
+        }
+    }
     if let Some((variant, interface)) = owned_graph {
         let mode_label = match variant {
             tono_core::three_tier::Variant::ThreeTier => "three-tier",
             tono_core::three_tier::Variant::AiHome => "AI Home",
         };
-        if !matches!(
-            resolve(
-                tono_core::sing_box::PreferredCore::SingBox,
-                proof,
-                true,
-                service_can_run
-            ),
-            CoreSelection::Run(CoreChoice::SingBox)
-        ) {
-            return Err(StageFailure::error(format!(
-                "{mode_label} requires authenticated sing-box and a supporting Service; fallback is forbidden"
-            )));
-        }
         if matches!(variant, tono_core::three_tier::Variant::AiHome) && !service_supports_ai_home {
             return Err(StageFailure::error(ai_home_service_refusal_message(
                 &service_probe,
@@ -139,45 +128,18 @@ pub(super) async fn prepare_owned_core(
         return Ok(PreparedCore {
             document: runtime.runtime_json().to_owned(),
             core_path: binary,
-            sing_box: true,
         });
     }
-    match resolve(preferred, proof, protection_armed, service_can_run) {
-        CoreSelection::Run(CoreChoice::SingBox) => compile_sing_box(
-            nodes,
-            selected,
-            routing,
-            secret,
-            ports,
-            None,
-            next_fake_ip_slot(state),
-            binary,
-        ),
-        CoreSelection::Run(CoreChoice::Mihomo { automatic_fallback }) => {
-            if automatic_fallback {
-                logging!(
-                    warn,
-                    Type::Service,
-                    "Tono: sing-box image is missing or unauthenticated before WFP; starting mihomo"
-                );
-            }
-            compile_mihomo(
-                nodes,
-                selected,
-                secret,
-                ports,
-                mihomo_path,
-                home_proxy,
-                home_socks5,
-            )
-        }
-        CoreSelection::ArmedRefusesFallback => Err(StageFailure::error(
-            "sing-box image is missing or unauthenticated and protection is already armed",
-        )),
-        CoreSelection::ServiceRefusesSingBox => {
-            Err(StageFailure::error(service_refusal_message(&service_probe)))
-        }
-    }
+    compile_sing_box(
+        nodes,
+        selected,
+        routing,
+        secret,
+        ports,
+        None,
+        next_fake_ip_slot(state),
+        binary,
+    )
 }
 
 pub(super) fn sing_box_runtime_document(
@@ -278,45 +240,18 @@ fn compile_sing_box(
     Ok(PreparedCore {
         document,
         core_path: binary,
-        sing_box: true,
     })
 }
 
-fn compile_mihomo(
-    nodes: &[ValidatedNode],
-    selected: &str,
-    secret: &str,
-    ports: RuntimePorts,
-    mihomo_path: &Path,
-    home_proxy: Option<&str>,
-    home_socks5: Option<&tono_core::CatalogHomeSocks5>,
-) -> Result<PreparedCore, StageFailure> {
-    let runtime = build_owned_runtime_with_ports(
-        nodes,
-        selected,
-        secret,
-        None,
-        home_proxy,
-        home_socks5,
-        ports,
-    )
-    .map_err(|error| StageFailure::error(error.to_string()))?;
-    Ok(PreparedCore {
-        document: runtime.yaml().to_string(),
-        core_path: mihomo_path.to_path_buf(),
-        sing_box: false,
-    })
-}
+/// No "connect" wording: `stamp_connect_failure` reads that as a TCP failure of the exit.
+const IMAGE_MISSING_MESSAGE: &str = "the sing-box program file is missing from the Tono installation; reinstall Tono";
+const IMAGE_UNAUTHENTICATED_MESSAGE: &str =
+    "the sing-box program file failed its integrity check; reinstall Tono";
 
-fn preference_path() -> PathBuf {
-    dirs::app_home_dir()
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("sing-box-core.json")
-}
-
-fn sing_box_binary(mihomo: &Path) -> PathBuf {
+/// The bundled image sits beside the path the Service reports for its core directory.
+fn sing_box_binary(core_path: &Path) -> PathBuf {
     let extension = if cfg!(windows) { ".exe" } else { "" };
-    mihomo.with_file_name(format!("sing-box{extension}"))
+    core_path.with_file_name(format!("sing-box{extension}"))
 }
 
 /// What the version probe proved about running sing-box. Only an answered,
@@ -395,7 +330,7 @@ fn unicode_interface_service_refusal_message(mode_label: &str, probe: &ServiceSi
 #[cfg(test)]
 mod tests {
     use super::{
-        ServiceSingBoxProbe, advance_fake_ip_slot, ai_home_service_refusal_message,
+        IMAGE_MISSING_MESSAGE, IMAGE_UNAUTHENTICATED_MESSAGE, ServiceSingBoxProbe, advance_fake_ip_slot, ai_home_service_refusal_message,
         interface_needs_unicode_service, service_refusal_message,
         unicode_interface_service_refusal_message,
     };
@@ -423,6 +358,17 @@ mod tests {
             })
             .contains("cannot run AI Home")
         );
+    }
+
+    /// A broken installation is not a network fault of the exit, and must not be reported as one.
+    #[test]
+    fn a_refused_image_is_not_stamped_as_a_network_failure() {
+        for message in [IMAGE_MISSING_MESSAGE, IMAGE_UNAUTHENTICATED_MESSAGE] {
+            assert_eq!(
+                tono_core::customer_failure::classify_connect_text(message),
+                tono_core::customer_failure::CustomerFailureCode::UnknownClassified
+            );
+        }
     }
 
     /// A revision-24 Service refuses `以太网` as an invalid binding; the App says why first.

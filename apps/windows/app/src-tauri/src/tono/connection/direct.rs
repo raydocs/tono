@@ -5,14 +5,14 @@ use std::time::Duration;
 use tauri::AppHandle;
 use tono_core::{
     EXIT_GROUP_NAME, CatalogRouting,
-    config::{self, RuntimePorts, build_owned_runtime_with_ports},
+    config::{self, RuntimePorts},
     node::ValidatedNode,
     sing_box::expected_clash_api_rules,
 };
 use tono_logging::{Type, logging};
 use tono_service_protocol::{
-    DirectRuntimeReloadResult, KillSwitchStatus, KillSwitchStatusMode, OwnerSessionProof, ProxyEndpoint,
-    ProxyProtocol, RuntimeBundle, ServiceLifecycleState, ServiceStatusSnapshot, StageRuntimeOutcome,
+    KillSwitchStatus, KillSwitchStatusMode, OwnerSessionProof, ProxyEndpoint,
+    ProxyProtocol, ServiceLifecycleState, ServiceStatusSnapshot,
 };
 use crate::core::service;
 use crate::process::AsyncHandler;
@@ -24,7 +24,7 @@ use crate::tono::{
 use super::BoxedTask;
 use super::cleanup::ensure_fresh;
 use super::controller::{
-    CONTROLLER_HTTP_TIMEOUT, controller_client, controller_url, lock_kill_switch_with_retries, wait_controller,
+    CONTROLLER_HTTP_TIMEOUT, controller_client, controller_url, wait_controller,
 };
 use super::controller_error_detail;
 use super::failure::StageFailure;
@@ -252,10 +252,6 @@ pub(super) const CLOUD_DNS_QUERY_RETRY_DELAY: Duration = Duration::from_millis(2
 /// Both WeChat and web-domain sets share this one deadline. The enclosing
 /// connect transaction remains the final fail-closed ceiling.
 pub(super) const CLOUD_POLICY_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(20);
-
-pub(super) const DIRECT_CONFIG_RELOAD_ATTEMPTS: u32 = 2;
-
-pub(super) const DIRECT_CONFIG_RELOAD_RETRY_DELAY: Duration = Duration::from_millis(350);
 
 pub(super) const DIRECT_CONFIG_RELOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -609,10 +605,8 @@ pub(super) async fn apply_cloud_policy(
     {
         return Ok(None);
     }
-    let sing_box = state.lock().await.sing_box_core;
-    if sing_box && !sing_box_direct_service_ready().await {
-        // A revision-18 Service has no process-replace route. PUT /configs does
-        // not apply, and the mihomo bracket would leave traffic Blocked.
+    if !sing_box_direct_service_ready().await {
+        // A revision-18 Service has no process-replace route.
         skip_optional_direct_policy(
             state,
             generation,
@@ -676,7 +670,7 @@ pub(super) async fn apply_cloud_policy(
         })
     };
     let (tcp_endpoints, tcp_direct_addresses) =
-        if sing_box && sing_box_direct_tcp_endpoints_ready().await {
+        if sing_box_direct_tcp_endpoints_ready().await {
             (
                 policy.document.tcp_endpoints.as_slice(),
                 policy.document.tcp_direct_addresses.as_slice(),
@@ -694,7 +688,7 @@ pub(super) async fn apply_cloud_policy(
         tcp_direct_addresses,
         node,
         wechat_path_regexes,
-        sing_box && policy_trusted,
+        policy_trusted,
     ) {
         Ok(plan) => plan,
         Err(reason) => {
@@ -725,142 +719,22 @@ pub(super) async fn apply_cloud_policy(
         plan.reviewed_direct_ports.clone()
     };
     let direct_interface = plan.physical_interface.clone();
-    if sing_box {
-        return replace_sing_box_for_direct(
-            state,
-            node,
-            nodes,
-            home_node,
-            home_socks5,
-            generation,
-            original_secret,
-            controller_port,
-            mixed_port,
-            &policy,
-            service_session,
-            &plan,
-            direct_endpoints,
-            reviewed_direct_ports,
-            direct_interface,
-        )
-        .await;
-    }
-
-    let expected_controller_rules = expected_controller_direct_rules(&plan);
-    // A suffix-only plan emits no rules without native-app pins. Opening the reload bracket
-    // for an empty graph would retract the healthy TUN permit and then fail controller read-back.
-    if expected_controller_rules.is_empty() {
-        return Ok(None);
-    }
-
-    // Build the staged bundle before the irreversible bracket. The controller secret and ports
-    // stay byte-identical: this is an in-place reload, not a replacement Core generation.
-    ensure_fresh(state, generation).await?;
-    let runtime = match build_owned_runtime_with_ports(
-        nodes,
-        &node.name,
-        original_secret,
-        Some(&plan),
-        home_node.map(|home| home.name.as_str()),
-        home_socks5,
-        RuntimePorts {
-            mixed_port,
-            controller_port,
-        },
-    ) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            // The full-tunnel runtime is already proven. A bad optional overlay
-            // must not tear that tunnel down.
-            skip_optional_direct_policy(
-                state,
-                generation,
-                format!("optional DIRECT runtime could not be built: {error}"),
-            ).await;
-            return Ok(None);
-        }
-    };
-    ensure_fresh(state, generation).await?;
-    let core_path = match service::tono_core_binary_path().await {
-        Ok(path) => path,
-        Err(error) => {
-            skip_optional_direct_policy(
-                state,
-                generation,
-                format!("optional DIRECT staging could not resolve the core path: {error}"),
-            ).await;
-            return Ok(None);
-        }
-    };
-    let bundle = RuntimeBundle {
-        yaml: runtime.yaml().to_string(),
-        assets: Vec::new(),
-        remote_providers: Vec::new(),
-        core_path: core_path.to_string_lossy().into_owned(),
-    };
-    let endpoint_digest = match tono_service_protocol::direct_endpoint_digest(&direct_endpoints) {
-        Ok(digest) => digest,
-        Err(error) => {
-            skip_optional_direct_policy(
-                state,
-                generation,
-                format!("optional DIRECT endpoint digest could not be calculated: {error}"),
-            ).await;
-            return Ok(None);
-        }
-    };
-
-    // Serialize the final snapshot check against policy sync, then retain the owned read guard in
-    // `PendingDirectCommit` until exact endpoint commit finishes.
-    let policy_guard = state.begin_policy_activation().await;
-    if !direct_context_is_current(state, generation, &node.name, &policy).await {
-        drop(policy_guard);
-        skip_optional_direct_policy(
-            state,
-            generation,
-            "cloud DIRECT policy changed before activation; retaining the full-tunnel runtime".to_owned(),
-        )
-        .await;
-        return Ok(None);
-    }
-    let active_session = service::active_direct_runtime_reload_session().map_err(StageFailure::error)?;
-    if active_session != *service_session {
-        return Err(StageFailure::error(
-            "service owner session changed before DIRECT runtime reload",
-        ));
-    }
-
-    activate_direct_runtime_cancellation_safe(
+    replace_sing_box_for_direct(
         state,
+        node,
+        nodes,
+        home_node,
+        home_socks5,
         generation,
-        node.name.clone(),
-        policy,
-        policy_guard,
-        service_session.clone(),
-        bundle,
-        direct_endpoints,
-        endpoint_digest,
-        original_secret.to_owned(),
+        original_secret,
         controller_port,
-        expected_controller_rules,
+        mixed_port,
+        &policy,
+        service_session,
+        &plan,
+        direct_endpoints,
         reviewed_direct_ports,
         direct_interface,
-        !plan.tcp_wechat_rules.is_empty() || !plan.udp_wechat_rules.is_empty(),
-        // Suffix routes share the signed native-app WFP port permit; without
-        // that permit they remain accepted policy but are intentionally
-        // tunnelled.
-        !plan.tcp_web_rules.is_empty()
-            || (!plan.tcp_wechat_rules.is_empty()
-                && !plan.wechat_process_path_regexes.is_empty()
-                && plan
-                    .web_suffix_rules
-                    .iter()
-                    .any(|(suffix, _)| tono_core::config::is_address_free_web_suffix(suffix))),
-        home_node.is_some() || home_socks5.is_some(),
-        plan.tcp_wechat_rules.len(),
-        plan.tcp_web_rules.len(),
-        plan.udp_wechat_rules.len(),
-        plan.wechat_process_path_regexes.clone(),
     )
     .await
 }
@@ -1016,57 +890,6 @@ pub(super) async fn controller_json(
         .json()
         .await
         .map_err(|error| format!("controller {path} returned invalid JSON: {error}"))
-}
-
-/// Controller waits may end when this connection is retired, while their detached owner still
-/// retracts the captured Service session before dropping lifecycle admission. Never wrap a
-/// mutating Service IPC here: its completion must remain owned through reconciliation.
-async fn wait_direct_controller<T>(
-    cancellation: &tokio_util::sync::CancellationToken,
-    future: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, StageFailure> {
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => Err(StageFailure::Stale),
-        result = future => result.map_err(StageFailure::error),
-    }
-}
-
-pub(super) async fn reload_controller_config(secret: &str, controller_port: u16, config_path: &str) -> Result<(), String> {
-    let client = controller_client(DIRECT_CONFIG_RELOAD_TIMEOUT)?;
-    let mut last = String::from("no response");
-    for attempt in 1..=DIRECT_CONFIG_RELOAD_ATTEMPTS {
-        match client
-            .put(controller_url(controller_port, "/configs"))
-            .bearer_auth(secret)
-            .query(&[("force", true)])
-            .json(&serde_json::json!({ "path": config_path }))
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => return Ok(()),
-            Ok(response) => {
-                let status = response.status();
-                let detail = response
-                    .text()
-                    .await
-                    .ok()
-                    .and_then(|body| controller_error_detail(&body));
-                last = match detail {
-                    Some(detail) => format!("config reload answered {status}: {detail}"),
-                    None => format!("config reload answered {status}"),
-                };
-                if !status.is_server_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return Err(last);
-                }
-            }
-            Err(error) => last = format!("config reload request failed: {error}"),
-        }
-        if attempt < DIRECT_CONFIG_RELOAD_ATTEMPTS {
-            tokio::time::sleep(DIRECT_CONFIG_RELOAD_RETRY_DELAY).await;
-        }
-    }
-    Err(format!("mihomo config reload remained ambiguous after replay: {last}"))
 }
 
 pub(super) fn controller_direct_graph_is_active(
@@ -1392,199 +1215,6 @@ pub(super) async fn reconcile_direct_reload_failure(session: &OwnerSessionProof)
     let (_, status) = prove_service_reload_mode(&snapshot, session, KillSwitchStatusMode::Blocked)?;
     prove_service_endpoint_digest(&status, &empty_digest)?;
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments, reason = "captures one immutable reload transaction")]
-pub(super) async fn activate_direct_runtime_cancellation_safe(
-    state: &Arc<TonoState>,
-    generation: u64,
-    selected_node: String,
-    policy: CapturedTrafficPolicy,
-    policy_guard: tokio::sync::OwnedRwLockReadGuard<()>,
-    session: OwnerSessionProof,
-    bundle: RuntimeBundle,
-    endpoints: Vec<ProxyEndpoint>,
-    endpoint_digest: String,
-    controller_secret: String,
-    controller_port: u16,
-    expected_controller_rules: Vec<ControllerDirectRuleProof>,
-    // Ports the Service should render the reviewed-port permit for. Non-empty only when this
-    // plan emitted process-scoped rules, so the permit and the routing are one surface rather
-    // than the Service inferring one from whichever pins happen to exist.
-    reviewed_direct_ports: Vec<u16>,
-    direct_interface: String,
-    require_wechat_direct: bool,
-    require_web_direct: bool,
-    claude_home: bool,
-    wechat_tcp: usize,
-    web_tcp: usize,
-    udp: usize,
-    wechat_process_path_regexes: Vec<String>,
-) -> Result<Option<PendingDirectCommit>, StageFailure> {
-    let mutation_guard = state.begin_connect_mutation().await;
-    if !direct_context_is_current(state, generation, &selected_node, &policy).await {
-        drop(mutation_guard);
-        return Err(StageFailure::Stale);
-    }
-    let cancellation = {
-        let inner = state.lock().await;
-        if inner.connect_generation != generation {
-            return Err(StageFailure::Stale);
-        }
-        inner.connect_cancellation.clone()
-    };
-    let task_state = Arc::clone(state);
-    let task = tokio::spawn(async move {
-        let _mutation_guard = mutation_guard;
-        let empty_digest = tono_service_protocol::direct_endpoint_digest(&[]).map_err(StageFailure::error)?;
-        let reconcile_session = session.clone();
-        let mut begin_attempted = false;
-        let activation = async {
-            let initial = service::tono_service_status_snapshot()
-                .await
-                .map_err(StageFailure::error)?;
-            let (initial_identity, initial_kill_switch) = prove_service_reload_mode(
-                &initial,
-                &session,
-                KillSwitchStatusMode::Locked,
-            )
-            .map_err(StageFailure::error)?;
-            prove_service_endpoint_digest(&initial_kill_switch, &empty_digest)
-                .map_err(StageFailure::error)?;
-
-            // From the moment this request is sent its response may be the only thing lost. Every
-            // later exit must therefore reconcile to an exact Blocked set; failures above this
-            // line have not touched the proven full-tunnel runtime and must not tear it down here.
-            begin_attempted = true;
-            mark_direct_reload_in_flight(&task_state, generation).await;
-            let begin = service::tono_begin_direct_runtime_reload(&session)
-                .await
-                .map_err(StageFailure::error)?;
-            let reload_id = validate_direct_reload_result(&begin, &session, None, &empty_digest)
-                .map_err(StageFailure::error)?;
-            ensure_fresh(&task_state, generation).await?;
-
-            let blocked = service::tono_service_status_snapshot()
-                .await
-                .map_err(StageFailure::error)?;
-            let (blocked_identity, blocked_kill_switch) = prove_service_reload_mode(
-                &blocked,
-                &session,
-                KillSwitchStatusMode::Blocked,
-            )
-            .map_err(StageFailure::error)?;
-            if blocked_identity != initial_identity {
-                return Err(StageFailure::error(
-                    "Core identity changed while the DIRECT fail-closed bracket was opened",
-                ));
-            }
-            prove_service_endpoint_digest(&blocked_kill_switch, &empty_digest)
-                .map_err(StageFailure::error)?;
-
-            let config_path = match service::tono_stage_runtime_for_direct_reload(&session, &bundle)
-                .await
-                .map_err(StageFailure::error)?
-            {
-                StageRuntimeOutcome::Staged { config_path } if !config_path.trim().is_empty() => {
-                    config_path
-                }
-                StageRuntimeOutcome::Staged { .. } => {
-                    return Err(StageFailure::error(
-                        "Tono Service staged DIRECT runtime without a config path",
-                    ));
-                }
-                StageRuntimeOutcome::RestartRequired { reason } => {
-                    return Err(StageFailure::error(format!(
-                        "Tono Service declined in-place DIRECT staging ({reason:?}); unsafe restart fallback is disabled"
-                    )));
-                }
-            };
-            ensure_fresh(&task_state, generation).await?;
-            wait_direct_controller(&cancellation,
-                reload_controller_config(&controller_secret, controller_port, &config_path),
-            ).await?;
-            wait_direct_controller(&cancellation,
-                wait_controller(&controller_secret, controller_port),
-            ).await?;
-            wait_direct_controller(&cancellation,
-                verify_controller_direct_runtime(
-                    &controller_secret,
-                    controller_port,
-                    &expected_controller_rules,
-                    &direct_interface,
-                    require_wechat_direct,
-                    require_web_direct,
-                    claude_home,
-                ),
-            ).await?;
-            ensure_fresh(&task_state, generation).await?;
-
-            lock_kill_switch_with_retries(&session)
-                .await
-                .map_err(StageFailure::error)?;
-            wait_direct_controller(&cancellation,
-                wait_controller(&controller_secret, controller_port),
-            ).await?;
-            let locked = service::tono_service_status_snapshot()
-                .await
-                .map_err(StageFailure::error)?;
-            let (core_identity, locked_kill_switch) =
-                prove_service_reload_mode(&locked, &session, KillSwitchStatusMode::Locked)
-                    .map_err(StageFailure::error)?;
-            if core_identity != initial_identity {
-                return Err(StageFailure::error(
-                    "Core identity changed during in-place DIRECT runtime reload",
-                ));
-            }
-            prove_service_endpoint_digest(&locked_kill_switch, &empty_digest)
-                .map_err(StageFailure::error)?;
-            // Do not run the ordinary App HTTPS probe in this bracket. WFP is already locked,
-            // while the next connect stage has not yet moved Windows DNS to the protected TUN
-            // resolver; a fresh reqwest client would therefore depend on the physical DNS path
-            // that the fail-closed policy intentionally blocks. The authoritative TUN proof
-            // runs in verify_post_lock after protected DNS and again before finalizing DIRECT
-            // endpoints. Until those checks pass, exact physical permits remain absent.
-            ensure_fresh(&task_state, generation).await?;
-
-            Ok(PendingDirectCommit {
-                _policy_guard: policy_guard,
-                policy,
-                selected_node,
-                session,
-                reload_id,
-                endpoints,
-                reviewed_direct_ports,
-                endpoint_digest,
-                core_identity,
-                controller_secret,
-                controller_port,
-                expected_controller_rules,
-                direct_interface,
-                require_wechat_direct,
-                require_web_direct,
-                claude_home,
-                wechat_tcp,
-                web_tcp,
-                udp,
-                wechat_process_path_regexes,
-                permits_already_committed: false,
-            })
-        }
-        .await;
-
-        if activation.is_err() && begin_attempted {
-            if let Err(reconcile) = reconcile_direct_reload_failure(&reconcile_session).await {
-                logging!(
-                    error,
-                    Type::Service,
-                    "Tono: DIRECT reload failed and fail-closed reconciliation also failed: {reconcile}"
-                );
-            }
-        }
-        activation.map(Some)
-    });
-    task.await
-        .map_err(|error| StageFailure::error(format!("DIRECT reload reconciliation task failed: {error}")))?
 }
 
 pub(super) async fn commit_direct_policy_cancellation_safe(
@@ -2962,58 +2592,5 @@ mod cancellation_tests {
         assert!(expected.iter().any(|r| {
             r.payload.contains("103.253.207.41/32") && r.proxy == "route(Tono-China-Direct)"
         }));
-    }
-    use tokio::io::AsyncReadExt as _;
-    use tokio::sync::oneshot;
-
-    #[tokio::test]
-    async fn disconnect_cancels_a_stalled_direct_reload_before_release_writer_admission() {
-        let state = Arc::new(TonoState::for_test());
-        let cancellation = state.lock().await.connect_cancellation.clone();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (requested, request_seen) = oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut bytes = [0; 1024];
-            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
-                let count = socket.read(&mut bytes).await.unwrap();
-                assert!(count > 0 && request.len() < 4096);
-                request.extend_from_slice(&bytes[..count]);
-            }
-            assert!(request.starts_with(b"PUT /configs?force=true "));
-            requested.send(()).unwrap();
-            // One stalled Core handler: it accepts the actual reload but never answers.
-            std::future::pending::<()>().await;
-        });
-        let mutation = state.begin_connect_mutation().await;
-        let (reconciling, reconciliation_started) = oneshot::channel();
-        let (reconciled, reconciliation_done) = oneshot::channel();
-        let worker = tokio::spawn(async move {
-            let _mutation = mutation;
-            let result = wait_direct_controller(&cancellation,
-                reload_controller_config("fixture-secret", port, "fixture.yaml"),
-            ).await;
-            reconciling.send(matches!(result, Err(StageFailure::Stale))).unwrap();
-            // Inject only the Service retraction boundary. The real owner retains its reader
-            // until this non-cancellable step has finished.
-            reconciliation_done.await.unwrap();
-        });
-        tokio::time::timeout(Duration::from_secs(5), request_seen).await.unwrap().unwrap();
-        state.lock().await.invalidate_connection(true);
-        let cancelled = tokio::time::timeout(Duration::from_secs(5), reconciliation_started).await;
-        if cancelled.is_err() {
-            worker.abort();
-            server.abort();
-        }
-        assert!(cancelled.expect("Restore must not wait for both 60-second reload attempts").unwrap());
-        let writer = state.begin_privileged_release();
-        tokio::pin!(writer);
-        assert!(futures::poll!(&mut writer).is_pending(), "retraction still owns the reader");
-        reconciled.send(()).unwrap();
-        drop(tokio::time::timeout(Duration::from_secs(5), writer).await.unwrap());
-        worker.await.unwrap();
-        server.abort();
     }
 }

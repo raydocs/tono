@@ -1,10 +1,8 @@
-//! Which core a connect may start, decided before WFP is armed.
+//! Whether a connect may start sing-box, decided before WFP is armed.
 //!
-//! Automatic mihomo is only for a missing or unauthenticated sing-box binary
-//! while protection is not armed. After arm, and when the Service cannot run
-//! sing-box, the caller must not swap cores.
+//! sing-box is the only core. A missing or unauthenticated image, or a Service
+//! that cannot run sing-box, refuses the connect; nothing else is started.
 
-use super::flag::PreferredCore;
 use sha2::{Digest as _, Sha256};
 use std::io::Read as _;
 use std::path::Path;
@@ -17,44 +15,19 @@ pub enum SingBoxBinaryProof {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoreChoice {
-    SingBox,
-    Mihomo { automatic_fallback: bool },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoreSelection {
-    Run(CoreChoice),
-    ArmedRefusesFallback,
+pub enum CoreAdmission {
+    Run,
+    ImageMissing,
+    ImageUnauthenticated,
     ServiceRefusesSingBox,
 }
 
-pub fn resolve(
-    preferred: PreferredCore,
-    proof: SingBoxBinaryProof,
-    protection_armed: bool,
-    service_can_run_sing_box: bool,
-) -> CoreSelection {
-    if preferred == PreferredCore::Mihomo {
-        return CoreSelection::Run(CoreChoice::Mihomo {
-            automatic_fallback: false,
-        });
-    }
+pub fn admit_core(proof: SingBoxBinaryProof, service_can_run_sing_box: bool) -> CoreAdmission {
     match proof {
-        SingBoxBinaryProof::Authenticated if service_can_run_sing_box => {
-            CoreSelection::Run(CoreChoice::SingBox)
-        }
-        SingBoxBinaryProof::Authenticated => CoreSelection::ServiceRefusesSingBox,
-        SingBoxBinaryProof::Missing | SingBoxBinaryProof::AuthenticationFailed
-            if !protection_armed =>
-        {
-            CoreSelection::Run(CoreChoice::Mihomo {
-                automatic_fallback: true,
-            })
-        }
-        SingBoxBinaryProof::Missing | SingBoxBinaryProof::AuthenticationFailed => {
-            CoreSelection::ArmedRefusesFallback
-        }
+        SingBoxBinaryProof::Missing => CoreAdmission::ImageMissing,
+        SingBoxBinaryProof::AuthenticationFailed => CoreAdmission::ImageUnauthenticated,
+        SingBoxBinaryProof::Authenticated if service_can_run_sing_box => CoreAdmission::Run,
+        SingBoxBinaryProof::Authenticated => CoreAdmission::ServiceRefusesSingBox,
     }
 }
 
@@ -128,72 +101,25 @@ fn sha256_hex(path: &Path) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CoreChoice, CoreSelection, PreferredCore, SingBoxBinaryProof, prove_sing_box_binary,
-        resolve,
-    };
+    use super::{CoreAdmission, SingBoxBinaryProof, admit_core, prove_sing_box_binary};
 
     #[test]
-    fn automatic_mihomo_only_before_arm_on_a_missing_or_unauthenticated_binary() {
+    fn only_an_authenticated_image_on_a_capable_service_runs() {
         assert_eq!(
-            resolve(
-                PreferredCore::SingBox,
-                SingBoxBinaryProof::Missing,
-                false,
-                true
-            ),
-            CoreSelection::Run(CoreChoice::Mihomo {
-                automatic_fallback: true
-            })
+            admit_core(SingBoxBinaryProof::Authenticated, true),
+            CoreAdmission::Run
         );
         assert_eq!(
-            resolve(
-                PreferredCore::SingBox,
-                SingBoxBinaryProof::AuthenticationFailed,
-                false,
-                true
-            ),
-            CoreSelection::Run(CoreChoice::Mihomo {
-                automatic_fallback: true
-            })
+            admit_core(SingBoxBinaryProof::Missing, true),
+            CoreAdmission::ImageMissing
         );
         assert_eq!(
-            resolve(
-                PreferredCore::SingBox,
-                SingBoxBinaryProof::Missing,
-                true,
-                true
-            ),
-            CoreSelection::ArmedRefusesFallback
+            admit_core(SingBoxBinaryProof::AuthenticationFailed, true),
+            CoreAdmission::ImageUnauthenticated
         );
         assert_eq!(
-            resolve(
-                PreferredCore::SingBox,
-                SingBoxBinaryProof::Authenticated,
-                false,
-                false
-            ),
-            CoreSelection::ServiceRefusesSingBox
-        );
-        assert_eq!(
-            resolve(
-                PreferredCore::SingBox,
-                SingBoxBinaryProof::Authenticated,
-                false,
-                true
-            ),
-            CoreSelection::Run(CoreChoice::SingBox)
-        );
-        assert_eq!(
-            resolve(
-                PreferredCore::Mihomo,
-                SingBoxBinaryProof::Authenticated,
-                false,
-                true
-            ),
-            CoreSelection::Run(CoreChoice::Mihomo {
-                automatic_fallback: false
-            })
+            admit_core(SingBoxBinaryProof::Authenticated, false),
+            CoreAdmission::ServiceRefusesSingBox
         );
     }
 
