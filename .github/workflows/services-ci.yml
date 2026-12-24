@@ -305,6 +305,9 @@ jobs:
       - name: Node-home Xray capabilities probe
         run: python3 -m unittest discover -s tooling/ops/node-home -p 'test_*.py'
 
+      - name: Xray compatibility list covers every shipped core
+        run: python3 tooling/ops/xray-compat/test_shipped_cores.py
+
   ops-contract:
     needs: release-duplicate
     if: needs.release-duplicate.result == 'success' && needs.release-duplicate.outputs.skip != 'true'

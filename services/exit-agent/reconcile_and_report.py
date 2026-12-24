@@ -112,6 +112,23 @@ HOME_BLACKHOLE_TAG = "home-blackhole"
 API_RULE_TAG = "tono-api-rule"
 HOME_PRIVATE_CIDRS_RULE_TAG = "tono-home-private-cidrs"
 HOME_CATCHALL_RULE_TAG = "tono-home-catchall"
+# Same rules as exit_metering_config.py. `adrules` replaces the whole table, so
+# leaving them out here would drop them from the live node.
+LOCAL_PORT_GUARD_RULE_TAG = "tono-local-port-guard"
+LOCAL_CIDR_GUARD_RULE_TAG = "tono-local-cidr-guard"
+LOCAL_GUARD_PORT = 10085
+LOCAL_GUARD_CIDRS: tuple[str, ...] = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
 ROUTING_SERVICE = "RoutingService"
 VERIFIED_NODE_HOME_XRAY_VERSIONS = frozenset({"26.3.27", "26.11.9"})
 NODE_HOME_METERING_PROTOCOL_VERSION = 3
@@ -1133,6 +1150,18 @@ def build_node_home_rules(outbound_to_users: dict[str, list[str]]) -> list[dict[
         "type": "field",
         "ruleTag": HOME_CATCHALL_RULE_TAG,
         "user": ["regexp:^h:"],
+        "outboundTag": HOME_BLACKHOLE_TAG,
+    })
+    rules.append({
+        "type": "field",
+        "ruleTag": LOCAL_PORT_GUARD_RULE_TAG,
+        "port": str(LOCAL_GUARD_PORT),
+        "outboundTag": HOME_BLACKHOLE_TAG,
+    })
+    rules.append({
+        "type": "field",
+        "ruleTag": LOCAL_CIDR_GUARD_RULE_TAG,
+        "ip": list(LOCAL_GUARD_CIDRS),
         "outboundTag": HOME_BLACKHOLE_TAG,
     })
     return rules

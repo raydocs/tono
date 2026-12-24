@@ -60,6 +60,27 @@ PRIVATE_HOME_CIDRS: tuple[str, ...] = (
     "fe80::/10",
     "::1/128",
 )
+# Customers' traffic leaves from the exit itself, so without this a connected
+# customer can dial the exit's own loopback, including API_PORT, which adds and
+# removes accounts. Xray enforces this by default only from v26.11.9; the pinned
+# version does not. The networks match the hy2 server's ACL, plus the
+# unspecified addresses, which Linux also delivers to loopback. A second rule
+# closes API_PORT by port alone, because a name that resolves to loopback never
+# matches an address rule under `AsIs`.
+LOCAL_PORT_GUARD_RULE_TAG = "tono-local-port-guard"
+LOCAL_CIDR_GUARD_RULE_TAG = "tono-local-cidr-guard"
+LOCAL_GUARD_CIDRS: tuple[str, ...] = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
 
 
 class Unsupported(RuntimeError):
@@ -70,6 +91,54 @@ def _vless_inbounds(config: dict) -> list[dict]:
     return [
         inbound for inbound in config.get("inbounds", [])
         if isinstance(inbound, dict) and inbound.get("protocol") == "vless"
+    ]
+
+
+def _ensure_blackhole(outbounds: list) -> None:
+    existing = [
+        outbound for outbound in outbounds
+        if isinstance(outbound, dict) and outbound.get("tag") == HOME_BLACKHOLE_TAG
+    ]
+    if any(outbound.get("protocol") != "blackhole" for outbound in existing):
+        raise Unsupported("existing home-blackhole outbound does not use protocol blackhole")
+    if not existing:
+        outbounds.append({"tag": HOME_BLACKHOLE_TAG, "protocol": "blackhole"})
+
+
+def _with_local_guard(rules: list) -> list:
+    """Place the guards after the API and `^h:` rules and before everything else.
+
+    The exit agent requires the first three rules to be exactly those, and any
+    later rule could otherwise send a private target to `direct` first.
+    """
+    guard_tags = {LOCAL_PORT_GUARD_RULE_TAG, LOCAL_CIDR_GUARD_RULE_TAG}
+    kept = [
+        rule for rule in rules
+        if not (isinstance(rule, dict) and rule.get("ruleTag") in guard_tags)
+    ]
+    position = 0
+    for rule in kept:
+        if not isinstance(rule, dict) or not (
+            rule.get("outboundTag") == API_TAG
+            or rule.get("ruleTag") in (HOME_PRIVATE_CIDRS_RULE_TAG, HOME_CATCHALL_RULE_TAG)
+        ):
+            break
+        position += 1
+    return [
+        *kept[:position],
+        {
+            "type": "field",
+            "ruleTag": LOCAL_PORT_GUARD_RULE_TAG,
+            "port": str(API_PORT),
+            "outboundTag": HOME_BLACKHOLE_TAG,
+        },
+        {
+            "type": "field",
+            "ruleTag": LOCAL_CIDR_GUARD_RULE_TAG,
+            "ip": list(LOCAL_GUARD_CIDRS),
+            "outboundTag": HOME_BLACKHOLE_TAG,
+        },
+        *kept[position:],
     ]
 
 
@@ -148,8 +217,13 @@ def with_metering(config: dict) -> dict:
             "inboundTag": [API_INBOUND_TAG],
             "outboundTag": API_TAG,
         })
-    routing["rules"] = rules
+    routing["rules"] = _with_local_guard(rules)
     result["routing"] = routing
+
+    outbounds = result.get("outbounds")
+    if not isinstance(outbounds, list) or not outbounds:
+        raise Unsupported("configuration has no outbounds")
+    _ensure_blackhole(outbounds)
 
     # Every existing client keeps its credential and gains a label, because a
     # client without one produces counters nobody can file. Labelled as shared
@@ -187,16 +261,6 @@ def with_node_home(config: dict) -> dict:
     if outbounds[0].get("protocol") != "freedom":
         raise Unsupported("configuration outbounds[0] must use protocol freedom")
     outbounds[0].setdefault("tag", DIRECT_OUTBOUND_TAG)
-
-    existing_blackhole = [
-        outbound for outbound in outbounds
-        if isinstance(outbound, dict) and outbound.get("tag") == HOME_BLACKHOLE_TAG
-    ]
-    if existing_blackhole:
-        if any(outbound.get("protocol") != "blackhole" for outbound in existing_blackhole):
-            raise Unsupported("existing home-blackhole outbound does not use protocol blackhole")
-    else:
-        outbounds.append({"tag": HOME_BLACKHOLE_TAG, "protocol": "blackhole"})
 
     for inbound in _vless_inbounds(result):
         inbound["sniffing"] = {"enabled": False}
@@ -238,6 +302,7 @@ def with_node_home(config: dict) -> dict:
         },
         *other_rules,
     ]
+    routing["rules"] = _with_local_guard(routing["rules"])
     return result
 
 

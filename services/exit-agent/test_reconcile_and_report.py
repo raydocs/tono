@@ -3487,7 +3487,8 @@ class NodeHomeSupport(unittest.TestCase):
             self.assertFalse(any(e == f"adu:{h_lbl}" for e in events))
             self.assertEqual(
                 [r["ruleTag"] for r in live_rules],
-                ["tono-api-rule", "tono-home-private-cidrs", "tono-home-catchall"],
+                ["tono-api-rule", "tono-home-private-cidrs", "tono-home-catchall",
+                 "tono-local-port-guard", "tono-local-cidr-guard"],
             )
 
     def test_outage_lease_preserves_inside_300s_and_tears_down_after_expiry_or_restart(self) -> None:
@@ -3594,7 +3595,8 @@ class NodeHomeSupport(unittest.TestCase):
         self.assertIn(u_lbl, live_clients)
         self.assertNotIn(h_lbl, live_clients)
         self.assertEqual(rmo_calls, ["home:he1:gen1"])
-        self.assertEqual([r["ruleTag"] for r in live_rules], ["tono-api-rule", "tono-home-private-cidrs", "tono-home-catchall"])
+        self.assertEqual([r["ruleTag"] for r in live_rules], ["tono-api-rule", "tono-home-private-cidrs", "tono-home-catchall",
+                 "tono-local-port-guard", "tono-local-cidr-guard"])
         saved = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["pendingDrainAcks"], [{"homeExitId": "he1", "retiredGeneration": "gen1"}])
         self.assertEqual(saved["activeHomeGenerations"], [])

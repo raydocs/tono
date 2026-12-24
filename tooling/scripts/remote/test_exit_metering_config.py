@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 import unittest
 from pathlib import Path
 
@@ -117,6 +118,50 @@ class EnablesAttribution(unittest.TestCase):
         self.assertEqual(updated["routing"]["rules"][0]["outboundTag"], module.API_TAG)
 
 
+class LocalGuard(unittest.TestCase):
+    """A connected customer must not reach the exit's own management API."""
+
+    def test_guards_come_right_after_the_api_rule_and_before_a_catch_all(self) -> None:
+        original = deployed_shape()
+        original["routing"] = {"rules": [{"type": "field", "network": "tcp,udp",
+                                          "outboundTag": "direct"}]}
+        updated = module.with_metering(original)
+        rules = updated["routing"]["rules"]
+        self.assertEqual(
+            [rule.get("ruleTag") for rule in rules],
+            [None, "tono-local-port-guard", "tono-local-cidr-guard", None],
+        )
+        self.assertEqual(rules[1]["port"], str(module.API_PORT))
+        self.assertIn("127.0.0.0/8", rules[2]["ip"])
+        for guard in rules[1:3]:
+            # Every customer, not only `^h:` ones.
+            self.assertNotIn("user", guard)
+            self.assertEqual(guard["outboundTag"], "home-blackhole")
+        self.assertIn({"tag": "home-blackhole", "protocol": "blackhole"}, updated["outbounds"])
+        self.assertEqual(updated["outbounds"][0]["protocol"], "freedom")
+
+    def test_a_node_metered_before_the_guard_existed_is_changed(self) -> None:
+        old = module.with_metering(deployed_shape())
+        old["routing"]["rules"] = [old["routing"]["rules"][0]]
+        old["outbounds"] = old["outbounds"][:1]
+        self.assertTrue(module.needs_changes(old))
+        self.assertFalse(module.needs_changes(module.with_metering(old)))
+
+    def test_a_plain_run_keeps_the_node_home_rule_order(self) -> None:
+        node_home = module.with_node_home(deployed_shape())
+        self.assertFalse(module.needs_changes(node_home))
+
+    def test_the_agent_installs_the_same_guards(self) -> None:
+        # `adrules` replaces the table, so a drifted copy would undo these.
+        source = Path(__file__).resolve().parents[3] / "services/exit-agent/reconcile_and_report.py"
+        spec = importlib.util.spec_from_file_location("exit_agent", source)
+        agent = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = agent
+        spec.loader.exec_module(agent)
+        static = module.with_node_home(deployed_shape())["routing"]["rules"]
+        self.assertEqual(agent.build_node_home_rules({}), static)
+
+
 class Idempotence(unittest.TestCase):
     def test_a_fresh_config_reports_work_to_do(self) -> None:
         self.assertTrue(module.needs_changes(deployed_shape()))
@@ -188,7 +233,10 @@ class NodeHomeStaticTopology(unittest.TestCase):
         self.assertEqual(updated["routing"]["rules"][1]["ip"], list(module.PRIVATE_HOME_CIDRS))
         self.assertEqual(updated["routing"]["rules"][1]["user"], ["regexp:^h:"])
         self.assertEqual(updated["routing"]["rules"][2]["user"], ["regexp:^h:"])
-        self.assertEqual(updated["routing"]["rules"][3]["outboundTag"], "direct")
+        self.assertEqual(
+            rule_tags[3:5], ["tono-local-port-guard", "tono-local-cidr-guard"],
+        )
+        self.assertEqual(updated["routing"]["rules"][5]["outboundTag"], "direct")
 
     def test_node_home_is_idempotent_across_metered_and_reapplied_configs(self) -> None:
         metered = module.with_metering(deployed_shape())
