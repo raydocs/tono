@@ -1063,15 +1063,13 @@ def ensure_home_outbound(
         "outbounds": [{
             "tag": tag,
             "protocol": "socks",
+            # Flat form: Xray 26.12.22 rejects the nested `servers` list, and
+            # 26.3.27 already accepts this one.
             "settings": {
-                "servers": [{
-                    "address": outbound["host"],
-                    "port": outbound["port"],
-                    "users": [{
-                        "user": outbound["username"],
-                        "pass": outbound["password"],
-                    }],
-                }],
+                "address": outbound["host"],
+                "port": outbound["port"],
+                "user": outbound["username"],
+                "pass": outbound["password"],
             },
         }],
     }

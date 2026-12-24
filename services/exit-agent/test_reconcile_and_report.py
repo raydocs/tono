@@ -3324,8 +3324,8 @@ class NodeHomeSupport(unittest.TestCase):
             if cmd == "ado":
                 doc = json.loads(Path(arguments[-1]).read_text())
                 ob = doc["outbounds"][0]
-                srv = ob["settings"]["servers"][0]
-                usr = srv["users"][0]
+                srv = ob["settings"]
+                self.assertNotIn("servers", srv)
                 # Check staging dir/file modes while staged file exists!
                 staged_file = Path(arguments[-1])
                 self.assertEqual(staged_file.stat().st_mode & 0o777, 0o600)
@@ -3338,7 +3338,7 @@ class NodeHomeSupport(unittest.TestCase):
                         "server": {
                             "address": srv["address"],
                             "port": srv["port"],
-                            "user": {"account": {"username": usr["user"], "password": usr["pass"]}},
+                            "user": {"account": {"username": srv["user"], "password": srv["pass"]}},
                         }
                     },
                 })
