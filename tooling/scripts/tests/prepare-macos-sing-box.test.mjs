@@ -13,7 +13,7 @@ test('go tarball retries and still checks the pinned sha256', () => {
 })
 
 test('pinned sing-box commit is fetched with a bounded retry', () => {
-  assert.match(script, /824dbcfb4dd0a95921840b1737b950cde590241e/)
+  assert.match(script, /ad93cbc1c4088f025dcc57842f66e76cb8c29085/)
   assert.match(script, /\$attempt" -ge 5/)
   assert.match(script, /pinned sing-box fetch failed/)
 })

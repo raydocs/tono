@@ -16,7 +16,7 @@ git init -q "$work/source"
 attempt=0
 while true; do
   if git -C "$work/source" fetch -q --depth=1 https://github.com/SagerNet/sing-box \
-    824dbcfb4dd0a95921840b1737b950cde590241e; then
+    ad93cbc1c4088f025dcc57842f66e76cb8c29085; then
     break
   fi
   attempt=$((attempt + 1))
@@ -32,13 +32,13 @@ export GOFLAGS=-mod=readonly GOTELEMETRY=off
 # Explicit cache preparation, not a fallback inside the offline builder.
 go -C "$work/source" mod download
 sh "$repo/tooling/scripts/build-sing-box.sh" build \
-  --candidate "$repo/tooling/scripts/sing-box/candidates/v1.15.0-alpha.13.json" \
+  --candidate "$repo/tooling/scripts/sing-box/candidates/v1.15.0-beta.6.json" \
   --source "$work/source" --go "$work/go/bin/go" \
   --target darwin-arm64 --output "$work/darwin"
 sh "$repo/tooling/scripts/build-sing-box.sh" verify \
-  --candidate "$repo/tooling/scripts/sing-box/candidates/v1.15.0-alpha.13.json" \
+  --candidate "$repo/tooling/scripts/sing-box/candidates/v1.15.0-beta.6.json" \
   --go "$work/go/bin/go" --target darwin-arm64 \
   --binary "$work/darwin/sing-box" --manifest "$work/darwin/manifest.json" \
-  --manifest-sha256 331c6cc41d53ae35d71fbcfddf70bb289e9414bca2248e87c12463a7614cb31d
-echo "647fb45b72a32b1cd324665010baf5141dedb347b4dedc66e61fce73e5076dce  $work/darwin/sing-box" | sha256sum -c -
+  --manifest-sha256 e605707bddeb612f71f6b1975381c45ae1e082d3c298ff146e796d0916a4ed56
+echo "365e9c4fd5109d8fa95fa064ed9492379ccc37bc2150cc75a7cbf92e5e9ad955  $work/darwin/sing-box" | sha256sum -c -
 install -m 755 "$work/darwin/sing-box" "$repo/apps/macos/Tono/Resources/sing-box"
