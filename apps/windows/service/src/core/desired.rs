@@ -401,7 +401,7 @@ async fn update_owner_desired_state(
     Ok(state)
 }
 
-async fn read_json_or_default<T>(path: &std::path::Path) -> Result<T>
+pub(super) async fn read_json_or_default<T>(path: &std::path::Path) -> Result<T>
 where
     T: for<'de> Deserialize<'de> + Default,
 {
@@ -422,7 +422,7 @@ where
     }
 }
 
-async fn write_json_atomic<T>(path: &std::path::Path, value: &T) -> Result<()>
+pub(super) async fn write_json_atomic<T>(path: &std::path::Path, value: &T) -> Result<()>
 where
     T: Serialize,
 {

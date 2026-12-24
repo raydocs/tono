@@ -1,0 +1,11 @@
+## 2026-12-24 · sing-box macOS 核心从 alpha.13 升到 1.15.0-beta.6（Windows 仍为 alpha.12）
+- 归属：ops 计划（sing-box 分阶段，不是客户发布门）；所有者 2026-12-24 要求 tono 跟进最新 sing-box beta。做法同 [#1809](https://github.com/raydocs/tono/pull/1809)。
+- 来源：分支 `claude/project-thread-do8idm`；未合 main。上游 `v1.15.0-beta.6` / `ad93cbc1c4088f025dcc57842f66e76cb8c29085`（2026-12-24，预发布）。构建配方不变，横幅 `1.15.0-beta.6-tono-b6.1`，sing-tun `v0.9.7-0.20261222125858-302c4921e72c`。
+- 缺陷修复：无 Tono 代码修复，只换核心。
+- 新增/优化：Reality 客户端不再去掉 X25519MLKEM768，能连 Xray 26.9.9 与 26.12.22（隔离网络用 beta.5 实测，alpha.12、alpha.13 连不上）。节点升级 Xray 须等客户端先升级。
+- 工程与测试：新增 `candidates/v1.15.0-beta.6.json` 与 `manifests/beta6/`；macOS 的 prepare、verify、其测试，linux 离线校验和 `test_certify.py` 改到 beta.6。清单由云端 Linux 主机的 `certify.py build` 生成；同一环境重建 alpha.13 darwin，二进制与清单摘要都和已提交的一致，所以构建可重现。托管 CI 会再重建并核对。连接基准的 stock 客户端仍是 alpha.13。
+- 验证：`certify.py check`（冻结 M0 样本、macOS 产品形状、hy2 证书形状）通过，`clash_rules.py check` 31 条一致，`test_certify.py` 等 Python 测试与 prepare 脚本的 Node 测试通过。未跑：xcodebuild、macOS 真机、真实节点。
+  - darwin-arm64：二进制 `365e9c4fd5109d8fa95fa064ed9492379ccc37bc2150cc75a7cbf92e5e9ad955`，清单 `e605707bddeb612f71f6b1975381c45ae1e082d3c298ff146e796d0916a4ed56`。
+  - windows-amd64-v2（只作认证记录，没有 Windows 门使用）：二进制 `a484ebee4dd0835ad6fab1b987f686774667a9532adf4ab586f07561be920125`。
+- 候选/发布：仅源码，无新候选。
+- 剩余限制：sing-tun 的 darwin 路由代码改动很大（路由增删按差异进行、网络变化后重试被跳过的路由、关闭顺序改变），合并前需要真机测试连接、断开、睡眠唤醒、换网和 PF。

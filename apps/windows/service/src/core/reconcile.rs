@@ -82,6 +82,8 @@ pub async fn reconcile_service_startup() -> Result<()> {
     // `exempt` already contains the startup record PID. Do not re-read a record that was removed
     // above: on later prepare passes an inactive record must not become a permanent exemption.
     sweep_orphan_core_processes(exempt, false).await?;
+    // A previous Service instance may have died before it could do this.
+    crate::core::weak_host::restore_after_core_exit().await;
 
     STARTUP_RECONCILED.store(true, Ordering::Release);
     Ok(())
