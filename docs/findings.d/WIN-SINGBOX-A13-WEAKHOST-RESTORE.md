@@ -4,4 +4,6 @@
 
 2026-12-24 续：在 `v1.15.0-beta.5`（sing-tun `302c4921e72c`）源码里仍然存在，而且更明确：`tun_bind_windows.go` 换成 `tun_interface_windows.go`，`enforceInterfaceOptions` 关闭 weak host send 后不再保存原值，`restoreWeakHostSend` 已删除，所以正常关闭 TUN 也不恢复。beta.6 用同一个 sing-tun。Windows 升级到 beta.5 或更高前，仍须由 Service 记录并恢复。源码核对，未实机复现。
 
+2026-12-24 再续：Service 侧修复已写（`apps/windows/service/src/core/weak_host.rs`，PR [#1905](https://github.com/raydocs/tono/pull/1905)）：启动核心前记录到磁盘，确认核心停止后恢复，Service 崩溃后由启动对账恢复。未合 main，未真机验证，所以状态保持 open。核心运行期间才被打开的项不恢复。
+
 依据：上游 [`tun_bind_windows.go`](https://github.com/SagerNet/sing-tun/blob/611d83b7a57b/tun_bind_windows.go)（`enforceInterfaceBinding` 关闭、`restoreWeakHostSend` 恢复）与 [`tun_windows.go` 的 `Close`](https://github.com/SagerNet/sing-tun/blob/611d83b7a57b/tun_windows.go#L676-L695)；Tono 停止路径 `apps/windows/service/src/core/manager.rs` 的 `kill_now` → `TerminateJobObject`。影响面：只涉及本来开着 weak host send 的网卡（IPv4 少见；IPv6 上 Teredo 会打开），以及依赖它的多宿主流量。不是泄漏，也不放宽 WFP。由 #1809 的独立审查（Codex gpt-6.1-sol xhigh）发现，主会话核对上游源码与 Tono 停止路径确认。

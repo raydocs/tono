@@ -551,6 +551,9 @@ async fn terminate_writers() -> (Vec<Incarnation>, bool) {
     if let Err(error) = crate::core::process::sweep_orphan_core_processes(&[], false).await {
         tracing::warn!("release: core sweep failed: {error:#}");
         complete = false;
+    } else {
+        // After an uninstall no Service is left to do this.
+        crate::core::weak_host::restore_after_core_exit().await;
     }
     match crate::core::process::image_candidates(&["tono-core.exe", "verge-mihomo.exe", "sing-box.exe"]) {
         Ok(cores) => {

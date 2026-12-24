@@ -88,6 +88,8 @@ mod selective_layer;
 #[cfg(feature = "standalone")]
 mod server;
 #[cfg(feature = "standalone")]
+mod weak_host;
+#[cfg(feature = "standalone")]
 mod sing_box_direct;
 #[cfg(feature = "standalone")]
 mod sing_box_fake_ip;
