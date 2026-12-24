@@ -170,7 +170,7 @@ jobs:
         # journal and contract steps stay cargo test, and the service job stays
         # cargo test because serial_test's lock is per process.
         working-directory: apps/windows
-        run: cargo nextest run --locked -p tono-core
+        run: cargo nextest run --locked -p tono-core -p tono-segue-core
 
       - name: Lint tono-core
         # After the tests so a lint never hides a failing test. The tests use
@@ -182,7 +182,7 @@ jobs:
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' app/rust-toolchain.toml)
           test -n "$toolchain"
           rustup toolchain install "$toolchain" --profile minimal --component clippy
-          cargo "+$toolchain" clippy --locked -p tono-core --all-targets -- -D warnings
+          cargo "+$toolchain" clippy --locked -p tono-core -p tono-segue-core --all-targets -- -D warnings
 
   core-coverage:
     needs: release-duplicate

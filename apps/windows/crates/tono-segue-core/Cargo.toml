@@ -1,0 +1,19 @@
+[package]
+name = "tono-segue-core"
+description = "Runs Segue's shared client on Tono's sing-box core. A proof, linked by no app, service or installer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+# raydocs/segue-app branch claude/project-thread-gt96jz. Move the pin to a
+# main commit once that pull request merges.
+segue-client = { git = "https://github.com/raydocs/segue-app", rev = "8247f0004d0da2c2d0253e0d4581616f37074b4c" }
+tono-core = { path = "../tono-core" }
+
+[dev-dependencies]
+serde_json = "1"
+serde_yaml_ng = "0.10"
