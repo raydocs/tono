@@ -329,14 +329,15 @@ def memory():
 
 
 def window():
-    """The signed-in, connected window, for the log."""
+    """The signed-in, connected window and its settings, for the log."""
     measure = os.path.join(os.path.dirname(os.path.abspath(__file__)), "measure.py")
     # ENV names the test account server; without it the app asks the real one.
-    subprocess.run([sys.executable, measure, "lite-connected", APP, "--runs", "1", "--idle", "3"],
-                   env=ENV, timeout=60)
-    if os.path.exists("lite-connected-window.png"):
-        with open("lite-connected-window.png", "rb") as file:
-            print("CONNECTED", base64.b64encode(file.read()).decode())
+    for name, more in (("connected", {}), ("settings", {"TONO_LITE_SETTINGS": "1"})):
+        subprocess.run([sys.executable, measure, f"lite-{name}", APP, "--runs", "1", "--idle", "3"],
+                       env={**ENV, **more}, timeout=60)
+        if os.path.exists(f"lite-{name}-window.png"):
+            with open(f"lite-{name}-window.png", "rb") as file:
+                print(name.upper(), base64.b64encode(file.read()).decode())
 
 
 def lost(what, seconds):

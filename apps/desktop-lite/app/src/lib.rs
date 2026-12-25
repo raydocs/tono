@@ -30,7 +30,7 @@ pub fn App() -> impl IntoElement {
         state: signal(shown()),
         working: signal(false),
         loading: signal(false),
-        page: signal(Page::Main),
+        page: signal(first_page()),
         // Made when first wanted, so a quiet start costs no window.
         open: signal(!backend::session().account().quiet()),
         window: signal(None),
@@ -80,6 +80,14 @@ fn shown() -> Shown {
 enum Page {
     Main,
     Settings,
+}
+
+/// A debug build can start on the settings, for the tests' picture of them.
+fn first_page() -> Page {
+    match cfg!(debug_assertions) && std::env::var_os("TONO_LITE_SETTINGS").is_some() {
+        true => Page::Settings,
+        false => Page::Main,
+    }
 }
 
 /// The window's state and the one action that may run at a time.

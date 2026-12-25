@@ -2,6 +2,7 @@
 
 只给所有者自己试用，不发布，也不接更新通道。
 
+- `pack.sh`：按当前系统选用下面两个脚本之一。
 - `windows.iss`：Inno Setup 脚本，生成 `TonoLite-test-<版本>-setup.exe`。
 - `macos.sh`：生成 `TonoLite-test-<版本>.pkg`，需要 Apple 芯片和 macOS 14 以上。
 - 两个安装包都没有正式签名。Windows 会提示“未知发布者”；macOS 要在“系统设置 → 隐私与安全性”里放行一次。
@@ -27,6 +28,19 @@
 Windows 在“已安装的应用”里卸载；macOS 双击 `/Applications/Tono Lite/Uninstall Tono Lite.command`。
 卸载会先断开、退出登录，再删掉服务、规则和上表的全部文件。系统凭据库里会留下一个随机的安装编号，
 重装时不会被当成新设备，也就不会把别的设备挤下线。锁没有解开时卸载会停下，文件保留，可以再试一次。
+
+## 更新
+
+编译时设了这三个变量的版本才会查更新，现在的测试安装包都没有设：
+
+| 变量 | 内容 |
+| --- | --- |
+| `TONO_LITE_BUILD` | 版本号，正整数。只装更大的 |
+| `TONO_LITE_UPDATE_KEY` | 签发布信息的 Ed25519 公钥，base64 |
+| `TONO_LITE_UPDATE_FEED` | 存放 `windows.json` 和 `macos.json` 的 https 目录 |
+
+发布信息用 `cargo run -p tono-lite-release --example sign` 生成，私钥种子只从环境变量读。
+后台自己再核对一遍签名、版本号、文件摘要和安装包的发布者，然后才运行安装包；更新期间 AI 锁不打开。
 
 ## 下载
 
