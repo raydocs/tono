@@ -5,7 +5,7 @@ use super::{
     wechat_paths_changed,
     CONNECT_TRANSACTION_TIMEOUT, CONTROLLER_READY_TIMEOUT, CORE_MISSING_SUSTAINED_SAMPLES,
     ControllerDirectRuleProof, CoreSample, EXIT_PROBE_ADVISORY_BUDGET, EXIT_PROBE_CLIENT_TIMEOUT,
-    EXIT_PROBE_CORE_TIMEOUT_MS, EXPLICIT_RELEASE_TIMEOUT, FailurePlan, HEALTH_FAILURE_THRESHOLD, HealthLegs,
+    EXIT_PROBE_CORE_TIMEOUT_MS, EXPLICIT_RELEASE_TIMEOUT, FailurePlan, HEALTH_FAILURE_THRESHOLD, HealthLegs, ProbeFailure,
     IN_PLACE_RECOVERY_COOLDOWN,
     LOCK_ATTEMPTS, LOCK_RETRY_INTERVAL, MAX_DIRECT_ENDPOINTS, NETWORK_EVENT_DEBOUNCE, NETWORK_MONITOR_INTERVAL,
     POST_LOCK_VERIFY_ROUND_DELAY, POST_LOCK_VERIFY_ROUNDS, RELEASE_RECONCILING_PREFIX, SERVICE_BUSY_PREFIX,
@@ -292,7 +292,10 @@ fn each_health_leg_thresholds_independently() {
         ("protected dns", |legs: &mut HealthLegs| {
             legs.observe_protected_dns(true)
         }),
-        ("probe", |legs: &mut HealthLegs| legs.observe_probe(true)),
+        ("probe", |legs: &mut HealthLegs| {
+            let now = std::time::Instant::now();
+            legs.observe_probe_failure(ProbeFailure::Local, now, now)
+        }),
         ("service", |legs: &mut HealthLegs| legs.observe_service_failure()),
     ] {
         let mut legs = HealthLegs::default();
@@ -307,7 +310,8 @@ fn each_health_leg_thresholds_independently() {
 fn only_boundary_legs_can_forbid_in_place_recovery() {
     let mut probe = HealthLegs::default();
     for _ in 0..HEALTH_FAILURE_THRESHOLD {
-        probe.observe_probe(true);
+        let now = std::time::Instant::now();
+        probe.observe_probe_failure(ProbeFailure::Local, now, now);
     }
     assert!(probe.invalid());
     assert!(!probe.protection_invalid());

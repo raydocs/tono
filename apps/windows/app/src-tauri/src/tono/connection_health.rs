@@ -27,6 +27,13 @@ pub const NETWORK_EVENT_DEBOUNCE: Duration = Duration::from_secs(2);
 /// healthy tunnel. Never build the monitor's interval anywhere but [`monitor_interval`].
 pub const HEALTH_FAILURE_THRESHOLD: u32 = 2;
 
+/// How long the exit must stay unreachable before the probe leg invalidates Connected
+/// (decision 143, as on macOS). A node that refuses connections, as one does while it restarts,
+/// fails each probe at once, so [`HEALTH_FAILURE_THRESHOLD`] alone is reached in one monitor
+/// interval. The teardown stops the core, which cuts every open connection, DIRECT ones
+/// included. The barrier keeps blocking tunnel traffic meanwhile, which is why this is bounded.
+pub const EXIT_OUTAGE_HOLD: Duration = Duration::ZERO;
+
 /// The independent health legs of the connected-lifetime monitor (F2).
 ///
 /// H8 — a failing `tono_service_status_snapshot()` used to increment *both* the kill-switch and
@@ -46,6 +53,11 @@ pub struct HealthLegs {
     pub probe: u32,
     /// Consecutive failed Service status IPCs.
     pub service: u32,
+    /// When the first probe of the current exit outage began.
+    exit_outage_since: Option<Instant>,
+    /// The probe leg is failing only because the exit does not answer, and has been for less
+    /// than [`EXIT_OUTAGE_HOLD`].
+    exit_outage_held: bool,
 }
 
 impl HealthLegs {
@@ -76,15 +88,35 @@ impl HealthLegs {
         };
     }
 
-    pub const fn observe_probe(&mut self, failed: bool) {
-        self.probe = if failed { self.probe.saturating_add(1) } else { 0 };
+    pub const fn observe_probe_ok(&mut self) {
+        self.probe = 0;
+        self.exit_outage_since = None;
+        self.exit_outage_held = false;
     }
 
-    /// Any leg that reached the threshold invalidates Connected.
+    /// One failed probe that ran from `began` to `ended`. The outage counts from `began`, so a
+    /// silent exit, whose probes each wait out their timeout, is confirmed no later than before.
+    /// Any other kind of failure ends the hold.
+    pub fn observe_probe_failure(&mut self, failure: ProbeFailure, began: Instant, ended: Instant) {
+        self.probe = self.probe.saturating_add(1);
+        match failure {
+            ProbeFailure::ExitUnreachable => {
+                let since = *self.exit_outage_since.get_or_insert(began);
+                self.exit_outage_held = ended.saturating_duration_since(since) < EXIT_OUTAGE_HOLD;
+            }
+            ProbeFailure::Local => {
+                self.exit_outage_since = None;
+                self.exit_outage_held = false;
+            }
+        }
+    }
+
+    /// Any leg that reached the threshold invalidates Connected, except a probe leg that is
+    /// still inside [`EXIT_OUTAGE_HOLD`].
     pub const fn invalid(&self) -> bool {
         health_threshold_reached(self.kill_switch)
             || health_threshold_reached(self.protected_dns)
-            || health_threshold_reached(self.probe)
+            || (health_threshold_reached(self.probe) && !self.exit_outage_held)
             || health_threshold_reached(self.service)
     }
 
@@ -95,6 +127,26 @@ impl HealthLegs {
     pub const fn protection_invalid(&self) -> bool {
         health_threshold_reached(self.kill_switch)
             || health_threshold_reached(self.protected_dns)
+    }
+}
+
+/// Where a failed data-plane probe stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeFailure {
+    /// The protected DNS answered and the request then failed: the exit, or the path to it, did
+    /// not answer. The core keeps dialling the same exit, so the session can resume by itself.
+    ExitUnreachable,
+    /// Protected DNS itself failed. The core answers it without the exit, so the core or the
+    /// TUN is broken, or a DNS leak check failed. Waiting repairs neither.
+    Local,
+}
+
+/// Classify the text of a failed proof. Every DNS stage names `DNS` or fails the fake-ip check.
+pub fn classify_probe_failure(error: &str) -> ProbeFailure {
+    if error.contains("DNS") || error.contains("fake-ip verification failed") {
+        ProbeFailure::Local
+    } else {
+        ProbeFailure::ExitUnreachable
     }
 }
 
@@ -589,8 +641,8 @@ pub fn gate_event_rebuild(
 #[cfg(test)]
 mod tests {
     use super::{
-        EVENT_REBUILD_CAP, EVENT_REBUILD_WINDOW, NetworkEventProbeEffect, NetworkEventProbePlan,
-        apply_network_event_probe, event_rebuild_allowed, exit_probe_due, gate_event_rebuild,
+        EVENT_REBUILD_CAP, EVENT_REBUILD_WINDOW, HealthLegs, NetworkEventProbeEffect, NetworkEventProbePlan, ProbeFailure,
+        apply_network_event_probe, classify_probe_failure, event_rebuild_allowed, exit_probe_due, gate_event_rebuild,
         may_recover_in_place, plan_network_event_probe,
     };
     use std::collections::VecDeque;
@@ -775,6 +827,75 @@ mod tests {
 
     /// WIN-EXIT-PROBE-SLOW-CONFIRM: the second sample of a failed exit probe is taken on the
     /// next tick, not a whole probe interval later.
+    /// Feed one probe that starts at `at` and takes `took`, both in seconds.
+    fn failed_probe(legs: &mut HealthLegs, base: Instant, failure: ProbeFailure, at: u64, took: u64) {
+        let began = base + Duration::from_secs(at);
+        legs.observe_probe_failure(failure, began, began + Duration::from_secs(took));
+    }
+
+    #[test]
+    fn a_short_exit_outage_keeps_the_session() {
+        let base = Instant::now();
+        let mut legs = HealthLegs::default();
+        for at in (0..30).step_by(2) {
+            failed_probe(&mut legs, base, ProbeFailure::ExitUnreachable, at, 0);
+            assert!(!legs.invalid(), "a short outage tore the session down at {at} s");
+        }
+        // The exit answers, so the next outage gets its own full hold.
+        legs.observe_probe_ok();
+        for at in [40, 69] {
+            failed_probe(&mut legs, base, ProbeFailure::ExitUnreachable, at, 0);
+            assert!(!legs.invalid(), "the previous outage counted at {at} s");
+        }
+        failed_probe(&mut legs, base, ProbeFailure::ExitUnreachable, 70, 0);
+        assert!(legs.invalid(), "an exit down for 30 s must invalidate");
+    }
+
+    #[test]
+    fn a_silent_exit_is_confirmed_by_the_second_timeout() {
+        let base = Instant::now();
+        let mut legs = HealthLegs::default();
+        failed_probe(&mut legs, base, ProbeFailure::ExitUnreachable, 0, 18);
+        assert!(!legs.invalid());
+        failed_probe(&mut legs, base, ProbeFailure::ExitUnreachable, 20, 18);
+        assert!(legs.invalid(), "the hold must not lengthen a silent outage");
+    }
+
+    #[test]
+    fn a_broken_local_tunnel_is_not_held() {
+        let base = Instant::now();
+        let mut legs = HealthLegs::default();
+        failed_probe(&mut legs, base, ProbeFailure::ExitUnreachable, 0, 0);
+        failed_probe(&mut legs, base, ProbeFailure::Local, 2, 0);
+        assert!(legs.invalid());
+    }
+
+    #[test]
+    fn a_failure_after_the_protected_dns_answered_is_the_exit() {
+        let failures = |detail: &str| format!("all 2 independent protected TUN probes failed: Google (tls): {detail}");
+        for exit in ["tls handshake eof", "connection closed before message completed", "operation timed out"] {
+            assert_eq!(classify_probe_failure(&failures(exit)), ProbeFailure::ExitUnreachable, "{exit}");
+        }
+        for local in [
+            failures("loopback DNS: dns timeout; TUN DNS: dns timeout"),
+            "cloud: fake-ip verification failed: www.gstatic.com A: timed out".into(),
+            "cloud: Claude anti-leak check failed: claude.ai resolved to non-protected IPv4 via Windows DNS Client".into(),
+        ] {
+            assert_eq!(classify_probe_failure(&local), ProbeFailure::Local, "{local}");
+        }
+    }
+
+    #[test]
+    fn the_hold_covers_only_the_probe_leg() {
+        let base = Instant::now();
+        let mut legs = HealthLegs::default();
+        failed_probe(&mut legs, base, ProbeFailure::ExitUnreachable, 0, 0);
+        failed_probe(&mut legs, base, ProbeFailure::ExitUnreachable, 2, 0);
+        legs.observe_kill_switch(true);
+        legs.observe_kill_switch(true);
+        assert!(legs.invalid());
+    }
+
     #[test]
     fn a_failed_exit_probe_is_confirmed_on_the_next_tick() {
         let interval = Duration::from_secs(120);
