@@ -8,6 +8,7 @@
 
 use super::{Interface, native, record_path};
 use crate::core::manager::CORE_MANAGER;
+use crate::core::update::security::tunnel_rows;
 use crate::direct_domains::{
     CLAUDE_HOME_DOMAINS, CLAUDE_HOME_IPV4_CIDRS, CLOUD_VIDEO_DOMAINS,
 };
@@ -18,7 +19,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, GetBestInterface,
+    ConvertInterfaceIndexToLuid, GetBestInterface,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::AF_INET;
@@ -49,13 +50,6 @@ fn physical_interface(probe: Ipv4Addr) -> Result<Interface> {
         ensure!(status == 0, "ConvertInterfaceIndexToLuid failed: {status}");
         Ok(Interface { luid: luid.Value, family: AF_INET })
     }
-}
-
-fn tun_present() -> bool {
-    let alias: Vec<u16> = "Tono".encode_utf16().chain(std::iter::once(0)).collect();
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: NUL-terminated alias and a valid out pointer.
-    unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) == 0 }
 }
 
 fn weak_host_send(interface: Interface) -> Result<bool> {
@@ -181,7 +175,7 @@ async fn connect_recover_and_disconnect_leave_the_adapter_as_it_was() -> Result<
     };
     let owner = OwnerIdentity::Windows { sid: "S-1-5-32-544".to_owned() };
 
-    ensure!(!tun_present(), "a Tono adapter already exists");
+    ensure!(tunnel_rows("Tono")?.0.is_empty(), "a Tono adapter already exists");
     let direct = answered_from(probe).context("the runner must be online before the test")?;
     let physical = physical_interface(probe)?;
     let original = weak_host_send(physical)?;
@@ -203,7 +197,12 @@ async fn connect_recover_and_disconnect_leave_the_adapter_as_it_was() -> Result<
     ensure!(restored?, "disconnect must turn weak host send back on");
     ensure!(forgotten, "a restored setting must not stay recorded");
     eventually("the TUN is gone and the network works", || {
-        Ok(!tun_present() && answered_from(probe)? == direct)
+        // A killed core leaves its interface row registered, but not present.
+        let (present, _) = tunnel_rows("Tono")?;
+        ensure!(present.is_empty(), "still present: {present:?}");
+        let source = answered_from(probe)?;
+        ensure!(source == direct, "traffic leaves from {source}, not {direct}");
+        Ok(true)
     })
     .await?;
     std::fs::remove_dir_all(&root)?;
