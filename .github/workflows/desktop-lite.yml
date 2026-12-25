@@ -28,8 +28,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           pip install --quiet psutil pillow
-          gh release download v0.0.87 --repo $env:GITHUB_REPOSITORY --pattern 'Tono_*_x64-setup.exe' --dir $env:RUNNER_TEMP
+          gh release download v0.0.89 --repo $env:GITHUB_REPOSITORY --pattern 'Tono_*_x64-setup.exe' --dir $env:RUNNER_TEMP
           $setup = Get-ChildItem "$env:RUNNER_TEMP/Tono_*_x64-setup.exe"
           $process = Start-Process $setup.FullName '/S' -PassThru
           if (-not $process.WaitForExit(300000) -or $process.ExitCode -ne 0) { throw 'install failed' }
