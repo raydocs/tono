@@ -4,9 +4,9 @@
 use segue_client::{
     Ack, ApiRequest, ApiResponse, ArmAck, ArmRequest, Client, ClientConfig, ClientError, Clock,
     Core, CredentialError, CredentialKey, CredentialStore, DataPlane, DataPlaneError, DisarmIntent,
-    DisarmRequest, Event, EventKind, HttpTransport, KernelPlan, Phase, Ports, PrepareError,
-    ProbeResult, Protector, ProtectorError, ProtectorEvidence, ProtectorStatus, Secret, StateKey,
-    StateStore, StoreError, TransportError,
+    DisarmRequest, Egress, EgressTransport, Event, EventKind, HttpTransport, KernelPlan, Phase,
+    Ports, PrepareError, ProbeResult, Protector, ProtectorError, ProtectorEvidence,
+    ProtectorStatus, Secret, StateKey, StateStore, StoreError, TransportError,
 };
 use serde_json::Value;
 use std::{cell::RefCell, process::Command, rc::Rc};
@@ -17,6 +17,7 @@ use tono_segue_core::{Mode, SingBoxCore, SingBoxInput};
 #[derive(Clone, Default)]
 struct Shell {
     armed_digests: Rc<RefCell<Vec<String>>>,
+    armed_egress: Rc<RefCell<Vec<Egress>>>,
     disarms: Rc<RefCell<Vec<DisarmIntent>>>,
 }
 
@@ -73,6 +74,7 @@ impl Protector for Shell {
         self.armed_digests
             .borrow_mut()
             .push(req.manifest_digest.clone());
+        *self.armed_egress.borrow_mut() = req.egress.clone();
         Ok(ArmAck {
             generation: req.generation,
             rules_digest: "rules".to_owned(),
@@ -201,6 +203,39 @@ fn segue_client_connects_and_disconnects_on_sing_box_plans() {
         client.disconnect(DisarmIntent::UserDisconnect).unwrap();
         assert_eq!(client.status().phase, Phase::Off);
         assert_eq!(*shell.disarms.borrow(), [DisarmIntent::UserDisconnect]);
+    }
+}
+
+#[test]
+fn arming_asks_for_the_selected_node_by_its_own_transport() {
+    let mut input = input(Mode::Stable);
+    let hysteria2 = serde_json::json!({
+        "name": "Fixture Hysteria", "type": "hysteria2", "server": "8.8.4.4", "port": 443,
+        "password": "33333333-3333-4333-8333-333333333333", "sni": "gamma.example",
+        "fingerprint": "ab".repeat(32),
+        "certificate-public-key-sha256": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    });
+    input
+        .nodes
+        .push(admit_node(&serde_yaml_ng::to_value(hysteria2).unwrap()).unwrap());
+    for (selected, ip, port, transport) in [
+        ("Fixture Beta", "9.9.9.9", 8443, EgressTransport::Tcp),
+        ("Fixture Hysteria", "8.8.4.4", 443, EgressTransport::Udp),
+    ] {
+        input.selected = selected.to_owned();
+        let shell = Shell::default();
+        let mut client = client(&shell);
+        client.connect().unwrap();
+        client.prepare_with(&SingBoxCore, &input).unwrap();
+        let ip = ip.to_owned();
+        assert_eq!(
+            *shell.armed_egress.borrow(),
+            [Egress {
+                ip,
+                port,
+                transport
+            }]
+        );
     }
 }
 

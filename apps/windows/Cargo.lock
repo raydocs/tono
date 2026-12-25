@@ -520,7 +520,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "segue-client"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-app?rev=8247f0004d0da2c2d0253e0d4581616f37074b4c#8247f0004d0da2c2d0253e0d4581616f37074b4c"
+source = "git+https://github.com/raydocs/segue-app?rev=51be970e0cc19b78dabed679f77a5f88bd7a08e4#51be970e0cc19b78dabed679f77a5f88bd7a08e4"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

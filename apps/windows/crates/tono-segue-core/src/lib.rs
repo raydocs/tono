@@ -9,14 +9,14 @@
 
 #![forbid(unsafe_code)]
 
-use segue_client::{Core, KernelPlan, PrepareError};
+use segue_client::{Core, Egress, EgressTransport, KernelPlan, PrepareError};
 use tono_core::{
     CatalogRouting,
     config::RuntimePorts,
     node::ValidatedNode,
     sing_box::{
-        OwnedSingBoxRuntime, RuntimeInput, SingBoxError, build_ai_home_runtime, build_runtime,
-        build_three_tier_runtime,
+        OwnedSingBoxRuntime, RuntimeInput, SingBoxError, Transport, build_ai_home_runtime,
+        build_runtime, build_three_tier_runtime,
     },
 };
 
@@ -48,9 +48,9 @@ pub struct SingBoxInput {
 pub struct SingBoxCore;
 
 impl SingBoxCore {
-    /// The compiled runtime. A shell needs it beside the plan: the plan has
-    /// no field for the dial endpoints the firewall must permit, or for the
-    /// nodes sing-box cannot run, which the user has to be told about.
+    /// The compiled runtime. A shell needs it beside the plan for the nodes
+    /// sing-box cannot run, which the user has to be told about, and for the
+    /// DIRECT endpoints, which are not exits.
     pub fn compile(&self, input: &SingBoxInput) -> Result<OwnedSingBoxRuntime, SingBoxError> {
         let runtime = RuntimeInput {
             nodes: &input.nodes,
@@ -81,12 +81,21 @@ impl Core for SingBoxCore {
         let runtime = self
             .compile(input)
             .map_err(|error| PrepareError::Core(code(error)))?;
+        let egress = runtime
+            .dial_endpoints()
+            .iter()
+            .map(|endpoint| Egress {
+                ip: endpoint.host.to_string(),
+                port: endpoint.port,
+                transport: match endpoint.transport {
+                    Transport::Tcp => EgressTransport::Tcp,
+                    Transport::Udp => EgressTransport::Udp,
+                },
+            })
+            .collect();
         // sing-box reads one document. Policy, ticket and fake-IP state files
         // belong to segue-kernel.
-        Ok(KernelPlan::new(
-            runtime.runtime_json().to_owned(),
-            Vec::new(),
-        ))
+        Ok(KernelPlan::new(runtime.runtime_json().to_owned(), Vec::new()).with_egress(egress))
     }
 }
 
