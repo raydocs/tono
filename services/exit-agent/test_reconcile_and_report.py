@@ -1780,6 +1780,276 @@ class Hy2RosterAuthorization(unittest.TestCase):
         self.assertEqual(self.path.read_text(), agent.HY2_ROSTER_MARKER + "\n")
 
 
+class FakeHysteria:
+    """The hysteria trafficStats API: one connection is cut per kick with traffic."""
+
+    def __init__(self, test: unittest.TestCase, directory: Path) -> None:
+        self.traffic: dict[str, dict[str, int]] = {}
+        self.online: dict[str, int] = {}
+        self.idle: set[str] = set()
+        self.kicks: list[list[str]] = []
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args) -> None:
+                return
+
+            def answer(self, status: int, document: object = None) -> None:
+                body = json.dumps(document).encode() if document is not None else b""
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def authorized(self) -> bool:
+                if self.headers.get("Authorization") == "s3cret":
+                    return True
+                self.answer(401)
+                return False
+
+            def do_GET(self) -> None:
+                if self.authorized():
+                    self.answer(200, {"/traffic": fake.traffic, "/online": fake.online}[self.path])
+
+            def do_POST(self) -> None:
+                if not self.authorized():
+                    return
+                ids = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.kicks.append(ids)
+                for session in ids:
+                    if session in fake.online and session not in fake.idle:
+                        fake.online[session] -= 1
+                        if not fake.online[session]:
+                            del fake.online[session]
+                self.answer(200)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        test.addCleanup(self.server.server_close)
+        test.addCleanup(self.server.shutdown)
+        self.settings = directory / agent.HY2_STATS_FILE
+        self.write_settings()
+
+    def write_settings(self, secret: str = "s3cret") -> None:
+        self.settings.write_text(json.dumps({"port": self.server.server_port, "secret": secret}))
+        self.settings.chmod(0o600)
+
+
+class Hy2Sessions(unittest.TestCase):
+    ALICE = {"userId": "alice", "deviceId": "d1", "clientUUID": "11111111-1111-4111-8111-111111111111"}
+    BOB = {"userId": "bob", "deviceId": "d2", "clientUUID": "22222222-2222-4222-8222-222222222222"}
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        allowlist = Path(directory.name) / "auth-allow.sha256"
+        allowlist.write_text("")
+        allowlist.chmod(0o640)
+        self.marker = "boot:1:1"
+        for patcher in (
+            patch.object(agent, "HY2_AUTH_ALLOWLIST", allowlist),
+            patch.object(agent, "hy2_start_marker", side_effect=lambda: self.marker),
+            patch.object(agent.time, "sleep"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.hysteria = FakeHysteria(self, Path(directory.name))
+        self.alice = agent.hy2_session_id(self.ALICE["clientUUID"])
+        self.bob = agent.hy2_session_id(self.BOB["clientUUID"])
+        self.label = agent.client_label("alice", "d1", self.ALICE["clientUUID"])
+
+    def switches(self, *names: str) -> None:
+        environ = {name: "1" for name in names}
+        patcher = patch.dict(agent.os.environ, environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def state(self) -> dict:
+        return {"totals": {self.label: 100}, "counterBaseline": {self.label: 100},
+                "pendingReports": [], "userTotals": {"alice": 100}}
+
+    def moved(self, session: str, tx: int, rx: int) -> None:
+        self.hysteria.traffic[session] = {"tx": tx, "rx": rx}
+
+    def test_both_features_are_off_unless_switched_on(self) -> None:
+        self.hysteria.online = {self.bob: 1}
+        self.moved(self.alice, 5, 5)
+        agent.sync_hy2_roster([self.ALICE])
+        state = self.state()
+        self.assertEqual(agent.kick_revoked_hy2(), 0)
+        self.assertIsNone(agent.note_hy2_usage(state, [self.ALICE]))
+        self.assertEqual(state, self.state())
+        self.assertEqual(self.hysteria.kicks, [])
+
+    def test_each_switch_works_without_the_other(self) -> None:
+        self.hysteria.online = {self.bob: 1}
+        agent.sync_hy2_roster([self.ALICE])
+        with patch.dict(agent.os.environ, {"TONO_HY2_METERING": "1"}):
+            self.assertEqual(agent.kick_revoked_hy2(), 0)
+        with patch.dict(agent.os.environ, {"TONO_HY2_KICK_REVOKED": "1"}):
+            state = self.state()
+            agent.note_hy2_usage(state, [self.ALICE])
+            self.assertEqual(state, self.state())
+            self.assertEqual(agent.kick_revoked_hy2(), 1)
+
+    def test_every_connection_of_a_revoked_account_is_cut_and_others_stay(self) -> None:
+        self.switches("TONO_HY2_KICK_REVOKED")
+        self.hysteria.online = {self.alice: 2, self.bob: 3}
+        agent.sync_hy2_roster([self.ALICE])
+        self.assertEqual(agent.kick_revoked_hy2(), 1)
+        self.assertEqual(self.hysteria.online, {self.alice: 2})
+        self.assertEqual(self.hysteria.kicks, [[self.bob]] * 3)
+
+    def test_an_idle_revoked_session_is_armed_without_failing_the_round(self) -> None:
+        self.switches("TONO_HY2_KICK_REVOKED")
+        self.hysteria.online, self.hysteria.idle = {self.bob: 1}, {self.bob}
+        agent.sync_hy2_roster([])
+        self.assertEqual(agent.kick_revoked_hy2(), 1)
+        self.assertEqual(len(self.hysteria.kicks), agent.HY2_KICK_PASSES)
+
+    def test_a_static_allowlist_is_never_used_to_cut_sessions(self) -> None:
+        self.switches("TONO_HY2_KICK_REVOKED")
+        self.hysteria.online = {self.bob: 1}
+        with self.assertRaisesRegex(agent.Refusal, "not owned by this agent"):
+            agent.kick_revoked_hy2()
+        self.assertEqual(self.hysteria.kicks, [])
+
+    def test_a_wrong_secret_or_readable_settings_file_is_refused(self) -> None:
+        self.switches("TONO_HY2_KICK_REVOKED")
+        agent.sync_hy2_roster([])
+        self.hysteria.write_settings("wrong")
+        with self.assertRaisesRegex(agent.Refusal, "answered 401"):
+            agent.kick_revoked_hy2()
+        self.hysteria.settings.chmod(0o644)
+        with self.assertRaisesRegex(agent.Refusal, "not a private"):
+            agent.kick_revoked_hy2()
+        self.hysteria.settings.unlink()
+        with self.assertRaisesRegex(agent.Refusal, "not enabled on this node"):
+            agent.kick_revoked_hy2()
+
+    def test_traffic_before_the_switch_is_not_billed_and_later_traffic_is(self) -> None:
+        self.switches("TONO_HY2_METERING")
+        self.moved(self.alice, 5_000, 5_000)
+        self.moved("0" * 12, 9, 9)
+        state = self.state()
+        self.assertIsNone(agent.note_hy2_usage(state, [self.ALICE]))
+        self.assertEqual(state["totals"], {self.label: 100})
+        self.moved(self.alice, 5_010, 5_020)
+        self.moved("0" * 12, 99, 99)
+        self.assertIsNone(agent.note_hy2_usage(state, [self.ALICE]))
+        self.assertEqual(state["totals"], {self.label: 130})
+        # The Xray fold that follows keeps the hy2 bytes and adds its own.
+        self.assertEqual(agent.lifetime_totals(state, {self.label: 107}), {self.label: 137})
+        self.assertEqual(state["userTotals"], {"alice": 100})
+
+    def test_a_hysteria_restart_counts_the_whole_new_reading_once(self) -> None:
+        self.switches("TONO_HY2_METERING")
+        state = self.state()
+        self.moved(self.alice, 10, 0)
+        agent.note_hy2_usage(state, [self.ALICE])
+        # Past the old figure already, so only the marker can tell.
+        self.marker = "boot:2:2"
+        self.moved(self.alice, 25, 0)
+        agent.note_hy2_usage(state, [self.ALICE])
+        self.assertEqual(state["totals"][self.label], 125)
+        # Without a marker, a counter that shrank says the same.
+        self.marker = None
+        self.moved(self.alice, 7, 0)
+        agent.note_hy2_usage(state, [self.ALICE])
+        self.assertEqual(state["totals"][self.label], 132)
+        agent.note_hy2_usage(state, [self.ALICE])
+        self.assertEqual(state["totals"][self.label], 132)
+
+    def test_a_revoked_account_still_owns_its_last_bytes(self) -> None:
+        self.switches("TONO_HY2_METERING")
+        state = self.state()
+        agent.note_hy2_usage(state, [self.ALICE, self.BOB])
+        self.moved(self.bob, 40, 2)
+        agent.note_hy2_usage(state, [self.ALICE])
+        self.assertEqual(agent.aggregate_user_totals(state["totals"]), {"alice": 100, "bob": 42})
+        # Unreachable control plane, no roster: the remembered owner is used.
+        self.moved(self.bob, 50, 2)
+        agent.note_hy2_usage(state, None)
+        self.assertEqual(agent.aggregate_user_totals(state["totals"])["bob"], 52)
+
+    def test_switching_off_and_on_again_forgives_the_gap(self) -> None:
+        state = self.state()
+        with patch.dict(agent.os.environ, {"TONO_HY2_METERING": "1"}):
+            agent.note_hy2_usage(state, [self.ALICE])
+        self.moved(self.alice, 1_000, 0)
+        agent.note_hy2_usage(state, [self.ALICE])
+        self.assertNotIn("hy2Usage", state)
+        with patch.dict(agent.os.environ, {"TONO_HY2_METERING": "1"}):
+            agent.note_hy2_usage(state, [self.ALICE])
+        self.assertEqual(state["totals"], {self.label: 100})
+
+    def test_an_unreadable_counter_changes_nothing_and_is_caught_up_later(self) -> None:
+        self.switches("TONO_HY2_METERING")
+        state = self.state()
+        agent.note_hy2_usage(state, [self.ALICE])
+        before = json.dumps(state, sort_keys=True)
+        self.moved(self.alice, 30, 0)
+        self.hysteria.write_settings("wrong")
+        self.assertIn("hy2 usage not counted", str(agent.note_hy2_usage(state, [self.ALICE])))
+        self.assertEqual(json.dumps(state, sort_keys=True), before)
+        self.hysteria.write_settings()
+        self.assertIsNone(agent.note_hy2_usage(state, [self.ALICE]))
+        self.assertEqual(state["totals"][self.label], 130)
+
+    def run_round(self, state_path: Path, counters: dict[str, int]) -> tuple[list, bool, bool]:
+        """One whole round against the fake hysteria; Xray and the network are mocked."""
+        sent: list = []
+
+        def deliver(_base, _token, path, state):
+            sent.extend(state["pendingReports"])
+            state["pendingReports"] = []
+            agent.save_state(path, state)
+            return len(sent), 0
+
+        with patch.dict(agent.os.environ, {
+            "TONO_API_BASE": "https://api.example.com",
+            "TONO_HOME_AGENT_TOKEN": "test-node-token",
+            "TONO_SOURCE_ID": "node-a",
+            "TONO_AGENT_STATE": str(state_path),
+        }), patch.object(agent, "xray_binary", return_value=Path("/nonexistent/xray")), \
+                patch.object(agent, "require_commands", return_value={}), \
+                patch.object(agent, "node_home_commands_present", return_value=False), \
+                patch.object(agent, "fetch_roster", return_value=(
+                    "node-a", 1_700_000_000, [self.ALICE], False, {"alice": 0})), \
+                patch.object(agent, "reconcile_and_read_stable", return_value=(
+                    0, 0, {self.label}, counters, "xray:1")), \
+                patch.object(agent, "acknowledge_roster") as roster_ack, \
+                patch.object(agent, "acknowledge_metering") as metering_ack, \
+                patch.object(agent, "deliver_queue", side_effect=deliver):
+            try:
+                agent.run_once(state_path)
+            except agent.Refusal as error:
+                self.refusal = str(error)
+        return sent, roster_ack.called, metering_ack.called
+
+    def test_a_round_reports_xray_and_hy2_bytes_together(self) -> None:
+        self.switches("TONO_HY2_METERING", "TONO_HY2_KICK_REVOKED")
+        self.hysteria.online = {self.alice: 1, self.bob: 1}
+        state_path = self.hysteria.settings.parent / "state.json"
+        state_path.write_text(json.dumps({**self.state(), "sourceId": "node-a"}))
+        self.moved(self.alice, 7, 0)
+        self.assertEqual(self.run_round(state_path, {self.label: 100}), ([], True, True))
+        self.assertEqual(self.hysteria.online, {self.alice: 1})
+        self.moved(self.alice, 10, 20)
+        sent, *acks = self.run_round(state_path, {self.label: 105})
+        self.assertEqual([(r["userId"], r["totalBytes"]) for r in sent], [("alice", 128)])
+        self.assertEqual(acks, [True, True])
+        # Stats API gone: Xray usage is still reported, only the metering ACK waits.
+        self.hysteria.write_settings("wrong")
+        with patch.dict(agent.os.environ, {"TONO_HY2_KICK_REVOKED": "0"}):
+            sent, *acks = self.run_round(state_path, {self.label: 110})
+        self.assertEqual([r["totalBytes"] for r in sent], [133])
+        self.assertEqual(acks, [True, False])
+        self.assertIn("hy2 usage not counted", self.refusal)
+        # With the kick switch on, an unverified cut keeps the whole round unacknowledged.
+        self.assertEqual(self.run_round(state_path, {self.label: 111}), ([], False, False))
+
+
 class Labels(unittest.TestCase):
     def test_the_label_written_is_the_label_the_control_plane_issues(self) -> None:
         # The control plane hands out `u:<userId>` and the fleet audit counts
