@@ -159,9 +159,10 @@ def prepare():
     page(18081, "home")
     card = network_card()
     print("SESSION card", card)
-    # The helper's own probe needs a certificate the system trusts, so that one
-    # host goes on to the internet, past the client's tunnel. The borrowed
-    # handshake needs a real TLS 1.3 server.
+    # The helper's own probe needs a certificate the system trusts, and so do
+    # the encrypted DNS questions sent through the gateway. Those two go on to
+    # the internet, past the client's tunnel. The borrowed handshake needs a
+    # real TLS 1.3 server.
     node = {
         "log": {"level": "info"},
         "inbounds": [
@@ -182,6 +183,7 @@ def prepare():
                        "domain_resolver": {"server": "dns", "strategy": "ipv4_only"}}],
         "route": {"default_domain_resolver": "dns", "rules": [
             {"inbound": ["home"], "domain_suffix": ["gstatic.com"], "action": "route", "outbound": "internet"},
+            {"ip_cidr": ["1.1.1.1/32"], "action": "route", "outbound": "internet"},
             {"inbound": ["home"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 18081},
             {"inbound": ["node"], "ip_cidr": [f"{HOME}/32"], "action": "route", "outbound": "out",
