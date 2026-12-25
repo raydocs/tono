@@ -172,6 +172,12 @@ impl Account {
         self.replace(None)
     }
 
+    pub fn delete_settings(&self) {
+        if let Some(folder) = self.settings_file.parent() {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+
     fn replace(&self, email: Option<String>) -> Result<(), String> {
         let mut state = self.state();
         let route = state.settings.route.take();

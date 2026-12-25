@@ -18,7 +18,7 @@ fn main() -> std::process::ExitCode {
     host::run_app(
         host::AppSource::Rust(host::Root::of::<tono_lite::App>()),
         host::AppOptions {
-            title: "Tono".to_owned(),
+            title: "Tono Lite".to_owned(),
             app_id: "com.raydocs.tono.lite".to_owned(),
             size: tono_lite::SIZE,
             // A menu bar app: no Dock icon.

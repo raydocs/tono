@@ -15,7 +15,7 @@ use tono_core::config::RuntimePorts;
 use tono_segue_core::{Mode, SingBoxCore, SingBoxInput};
 
 use crate::account::Route;
-use crate::{Account, TUNNEL};
+use crate::{Account, RELEASED_TUNNEL, TUNNEL};
 
 /// Where the helper listens.
 pub const SERVICE: &str = if cfg!(windows) {
@@ -78,6 +78,12 @@ impl Session {
 
     /// Installs a fresh plan, then arms. A refused plan arms nothing.
     pub async fn connect(&self) -> Result<View, String> {
+        if netdev::get_interfaces()
+            .into_iter()
+            .any(|card| card.is_up() && name(card) == RELEASED_TUNNEL)
+        {
+            return Err("旧版 Tono 还连着，请先在旧版里断开".to_owned());
+        }
         let document = self.plan(self.account.route().await?)?;
         let request = Envelope::install_bundle(&InstallBundle {
             schema_version: 1,
@@ -120,6 +126,15 @@ impl Session {
             return Err("还没有断开，请重试".to_owned());
         }
         self.account.sign_out().await
+    }
+
+    /// Before the app is removed: signs out and deletes its settings. The
+    /// installation id stays in the system's vault, so that installing again
+    /// does not count as a new device and sign another one out.
+    pub async fn forget(&self) -> Result<(), String> {
+        let signed_out = self.sign_out().await;
+        self.account.delete_settings();
+        signed_out
     }
 
     fn plan(&self, route: Route) -> Result<String, String> {

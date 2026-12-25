@@ -1,0 +1,10 @@
+#!/bin/bash
+# Runs as root before the files are replaced. The lock stays as it is.
+set -u
+if [ -e /Library/LaunchDaemons/com.segue.core-helper.plist ]; then
+  echo "Segue is installed and uses the same AI lock; remove it first." >&2
+  exit 1
+fi
+pkill -x TonoLite
+helper=/Library/PrivilegedHelperTools/com.raydocs.tono.lite/tono-lite-helper
+if [ -x "$helper" ]; then "$helper" stop; fi

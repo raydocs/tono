@@ -70,7 +70,7 @@ pub fn watch(changes: tokio::sync::mpsc::UnboundedSender<()>) {
     });
 }
 
-/// `TonoLite connect|disconnect|status|sign-out FILE`, `choose ROUTE FILE`:
+/// `TonoLite connect|disconnect|status|sign-out|forget FILE`, `choose ROUTE FILE`:
 /// what the window does, for scripts. The answer goes to FILE, because a
 /// windowed Windows program has no standard output. Debug builds also take
 /// `sign-in EMAIL CODE FILE`, for a test server whose code is known.
@@ -92,6 +92,7 @@ pub fn command() -> Option<ExitCode> {
             ["disconnect"] => return Ok(session.disconnect().await),
             ["status"] => {}
             ["sign-out"] => session.sign_out().await?,
+            ["forget"] => session.forget().await?,
             ["choose", route] => {
                 account.refresh().await?;
                 session.choose(route).await?;

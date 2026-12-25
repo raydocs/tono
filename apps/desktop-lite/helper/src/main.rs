@@ -4,8 +4,10 @@
 //!
 //! `tono-lite-helper --state DIR --core SING-BOX --app APP --owner USER`
 //! runs in the foreground until it is ended. The lock stays when it ends.
-//! Registering it with the SCM or launchd is packaging, which this prototype
-//! leaves out.
+//!
+//! An installer calls the installed copy instead: `install [--owner USER]`
+//! registers it with the SCM or launchd, which then run `service`; `stop`
+//! ends it before its files are replaced; `uninstall` takes it all back.
 
 mod control;
 mod document;
@@ -13,16 +15,16 @@ mod document;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(not(any(windows, target_os = "macos")), path = "unsupported.rs")]
 mod platform;
+mod setup;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use segue_helper::AiLockList;
 use segue_service::kernel::LaunchRequest;
 use segue_service::paths::Paths;
-use segue_service::protocol::{Request, decode_request, error_reply, status_reply};
-use segue_service::service::{Product, Service, TICK_MS};
+use segue_service::protocol::{Request, decode_request, error_reply};
+use segue_service::service::{Product, Service};
 use segue_service::status_feed::StatusFeed;
 use tono_core::direct_domains::{
     CLAUDE_HOME_DOMAINS, CLAUDE_HOME_IPV4_CIDRS, MOBILE_HOME_AUX_SUFFIXES,
@@ -35,6 +37,7 @@ pub struct Args {
     #[cfg_attr(not(windows), allow(dead_code))]
     app: PathBuf,
     /// The user that may connect: a uid, or a SID on Windows.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     owner: String,
 }
 
@@ -125,12 +128,8 @@ fn run(args: Args) -> std::io::Result<()> {
     };
     platform::listen(&args, handler)?;
     eprintln!("tono-lite-helper is listening");
-    let started = Instant::now();
-    loop {
-        let status = lock(&service).tick(started.elapsed().as_millis() as u64);
-        feed.publish(status_reply(&status));
-        std::thread::sleep(Duration::from_millis(TICK_MS));
-    }
+    platform::supervise(&service, &feed);
+    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -138,11 +137,26 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn main() {
-    let Some(args) = Args::parse(std::env::args_os().skip(1)) else {
-        eprintln!("usage: tono-lite-helper --state DIR --core SING-BOX --app APP --owner USER");
-        std::process::exit(2);
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let words: Vec<_> = args.iter().filter_map(|a| a.to_str()).collect();
+    let done = match words[..] {
+        ["service"] => std::process::exit(platform::service()),
+        ["install"] => platform::default_owner().and_then(|owner| setup::install(&owner)),
+        ["install", "--owner", owner] => setup::install(owner),
+        ["stop"] => platform::stop(),
+        ["uninstall"] => setup::uninstall(),
+        _ => match Args::parse(args) {
+            Some(args) => run(args),
+            None => {
+                eprintln!(
+                    "usage: tono-lite-helper install [--owner USER] | stop | uninstall\n       \
+                     tono-lite-helper --state DIR --core SING-BOX --app APP --owner USER"
+                );
+                std::process::exit(2);
+            }
+        },
     };
-    if let Err(error) = run(args) {
+    if let Err(error) = done {
         eprintln!("tono-lite-helper: {error}");
         std::process::exit(1);
     }

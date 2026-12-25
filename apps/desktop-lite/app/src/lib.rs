@@ -31,7 +31,7 @@ pub fn App() -> impl IntoElement {
     attributes.maximizable = Some(false);
     window()
         .id("main")
-        .title("Tono")
+        .title("Tono Lite")
         .default_size(size(px(SIZE.0 as f32), px(SIZE.1 as f32)))
         .attributes(attributes)
         .content(content)
@@ -158,7 +158,7 @@ fn content() -> impl IntoElement {
         set_tray(
             tray()
                 .icon(ImageSrc::rgba(32, 32, icon(phase)))
-                .tooltip(format!("Tono · {title}"))
+                .tooltip(format!("Tono Lite · {title}"))
                 .on_click(move |_| {
                     if toggle.state().is_some_and(|s| s.visible) {
                         toggle.hide();
@@ -168,7 +168,7 @@ fn content() -> impl IntoElement {
                     }
                 })
                 .menu([
-                    MenuItem::new("打开 Tono").on_select(move || {
+                    MenuItem::new("打开 Tono Lite").on_select(move || {
                         show.show();
                         show.focus();
                     }),

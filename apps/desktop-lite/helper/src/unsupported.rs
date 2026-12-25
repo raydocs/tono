@@ -1,11 +1,15 @@
 //! Linux CI builds the shared parts and runs their tests.
 
 use std::io;
+use std::sync::Mutex;
 
 use segue_helper::NrptRule;
 use segue_helper::wfp::WfpPlan;
 use segue_service::kernel::{KernelChild, KernelLauncher, LaunchRequest};
 use segue_service::machine::{Machine, NrptState, WfpState};
+use segue_service::release::ServiceControl;
+use segue_service::service::Service;
+use segue_service::status_feed::StatusFeed;
 
 use crate::Args;
 
@@ -16,6 +20,62 @@ pub struct Nothing;
 
 fn unsupported() -> io::Error {
     io::Error::other("runs only on Windows and macOS")
+}
+
+pub fn installed(_: String) -> io::Result<Args> {
+    Err(unsupported())
+}
+
+pub fn default_owner() -> io::Result<String> {
+    Err(unsupported())
+}
+
+pub fn other_lock() -> Option<&'static str> {
+    None
+}
+
+pub fn registered() -> bool {
+    false
+}
+
+pub fn register(_: &Args) -> io::Result<()> {
+    Err(unsupported())
+}
+
+pub fn unregister() -> io::Result<()> {
+    Err(unsupported())
+}
+
+pub fn start() -> io::Result<()> {
+    Err(unsupported())
+}
+
+pub fn stop() -> io::Result<()> {
+    Err(unsupported())
+}
+
+pub fn service() -> i32 {
+    2
+}
+
+pub fn supervise(_: &Mutex<Service<Nothing>>, _: &StatusFeed) {}
+
+pub type Services = Nothing;
+
+impl Nothing {
+    pub fn new(_: &Args) -> io::Result<Self> {
+        Err(unsupported())
+    }
+}
+
+impl ServiceControl for Nothing {
+    fn stop_service(&mut self) -> bool {
+        false
+    }
+    fn stop_kernel(&mut self) -> bool {
+        false
+    }
+    fn start_service(&mut self) {}
 }
 
 pub fn prepare(_: &Args) -> io::Result<()> {

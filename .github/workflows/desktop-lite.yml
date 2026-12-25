@@ -1,7 +1,8 @@
 name: Desktop lite
 
 # The light desktop prototype (apps/desktop-lite) and its comparison with the
-# released app. Not called by ci-gate and never publishes anything.
+# released app. Not called by ci-gate and never publishes anything:
+# the test packages it uploads are encrypted.
 on:
   pull_request:
     paths:
@@ -181,13 +182,43 @@ jobs:
             cp ../apps/desktop-lite/target/release/$name* .
           done
           rm -f ./*.d ./*.pdb
-          cp "$RUNNER_TEMP"/out/sing-box* .
+          for core in "$RUNNER_TEMP"/out/sing-box*; do
+            cp "$core" "tono-lite-core${core##*sing-box}"
+          done
           mkdir ../session && cp ./* ../session
           cp ../apps/desktop-lite/target/debug/TonoLite* ../session
           rm -f ../session/*.d ../session/*.pdb
           ls -l
           tar -cJf ../lite.tar.xz .
           echo "SIZE compressed $(du -m ../lite.tar.xz | cut -f1) MB, installed $(du -sm . | cut -f1) MB"
+      # Unsigned, to try on the owner's own machines; never released. The second
+      # one holds the debug app, which can sign in at the test server.
+      - name: Build the test packages
+        run: |
+          set -euo pipefail
+          (cd apps/desktop-lite && cargo build --release -p tono-lite-helper --features unsigned-test-package --locked)
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/desktop-lite/Cargo.toml | head -1)
+          pack() {
+            mkdir -p "$1"
+            cp apps/desktop-lite/target/"$2"/TonoLite* apps/desktop-lite/target/release/tono-lite-helper* lite/tono-lite-core* "$1"
+            rm -f "$1"/*.d "$1"/*.pdb
+            if [ "$RUNNER_OS" = Windows ]; then
+              MSYS2_ARG_CONV_EXCL='*' "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" /Q "/DVersion=$version" \
+                "/DSource=$(cygpath -aw "$1")" "/DOutput=$(cygpath -aw "$1-out")" \
+                "$(cygpath -aw apps/desktop-lite/package/windows.iss)"
+            else
+              apps/desktop-lite/package/macos.sh "$version" "$1" "$1-out"
+            fi
+          }
+          pack plain release
+          pack tested debug
+          ls -l plain-out tested-out
+          # This repository is public and these are not for users.
+          mkdir -p packages
+          for file in plain-out/*; do
+            openssl cms -encrypt -binary -aes256 -outform DER -in "$file" \
+              -out "packages/$(basename "$file").enc" apps/desktop-lite/package/download.pem
+          done
       # The helper starts only a core signed by its own publisher and answers
       # only an app signed by it. A certificate made for this run stands in.
       - name: Sign for this machine
@@ -224,6 +255,28 @@ jobs:
         if: always() && env.PYTHON != ''
         timeout-minutes: 10
         run: '"$PYTHON" -u apps/desktop-lite/bench/session.py session'
+      - name: Install the released app
+        if: always() && env.PYTHON != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            gh release download v0.0.89 --repo "$GITHUB_REPOSITORY" --pattern 'Tono_*_x64-setup.exe' --dir released
+            MSYS2_ARG_CONV_EXCL='*' released/Tono_*_x64-setup.exe /S
+          else
+            gh release download tono-macos-0.0.89-build90 --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir released
+            sudo ditto -x -k released/Tono-*.zip /Applications
+          fi
+      - name: Install, update, connect and uninstall beside the released app
+        if: always() && env.PYTHON != ''
+        timeout-minutes: 12
+        run: '"$PYTHON" -u apps/desktop-lite/bench/package.py session plain-out/* tested-out/*'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-package-${{ matrix.os }}
+          path: packages/
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

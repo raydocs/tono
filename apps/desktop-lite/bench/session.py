@@ -1,6 +1,6 @@
 """One real session of the light prototype on a throwaway machine.
 
-python session.py <folder with TonoLite, tono-lite-helper and sing-box>
+python session.py <folder with TonoLite, tono-lite-helper and tono-lite-core>
 
 TonoLite is a debug build: only that one signs in at a server on this machine,
 which this script plays. A second sing-box plays the node and the residential gateway, on an address
@@ -30,7 +30,7 @@ import psutil
 WINDOWS = sys.platform == "win32"
 FOLDER = os.path.abspath(sys.argv[1])
 EXE = ".exe" if WINDOWS else ""
-APP, HELPER, CORE = (os.path.join(FOLDER, n + EXE) for n in ("TonoLite", "tono-lite-helper", "sing-box"))
+APP, HELPER, CORE = (os.path.join(FOLDER, n + EXE) for n in ("TonoLite", "tono-lite-helper", "tono-lite-core"))
 WORK = tempfile.mkdtemp(prefix="tono-lite-")
 STATE = os.path.join(WORK, "state")
 
@@ -270,6 +270,8 @@ def prepare():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with open(os.path.join(WORK, "node.json"), "w", encoding="utf-8") as file:
         json.dump(node, file)
+    if any(a.address == NODE for card in psutil.net_if_addrs().values() for a in card):
+        return
     if WINDOWS:
         # Otherwise a second address turns DHCP off and the runner goes dark.
         run("netsh", "interface", "ipv4", "set", "interface", card, "dhcpstaticipcoexistence=enabled")
@@ -397,6 +399,8 @@ def session():
 
 def logs():
     for name in ("helper.log", "node.log"):
+        if not os.path.exists(os.path.join(WORK, name)):
+            continue
         print(f"--- {name}")
         print("".join(open(os.path.join(WORK, name), errors="replace").readlines()[-40:]))
     print(run(*SUDO, sys.executable, "-c",
@@ -407,22 +411,33 @@ def logs():
 
 # Its own copy, so killing the client's core leaves the node alone.
 NODE_CORE = os.path.join(WORK, "node-core" + EXE)
-shutil.copy(CORE, NODE_CORE)
 ENV = {**os.environ, "TONO_LITE_API": "http://127.0.0.1:18090"}
-prepare()
-node = start_node()
-time.sleep(2)
-if node.poll() is not None:
-    raise SystemExit(open(os.path.join(WORK, "node.log")).read())
-try:
-    session()
-finally:
-    node.kill()
-    if not results or not all(results):
-        # Leave the runner its network, then say what happened.
-        kill_image(HELPER)
-        kill_image(CORE)
-        print("SESSION status", json.dumps(app("status"), ensure_ascii=False))
-        logs()
-print(f"SESSION {sum(results)} of {len(results)} checks passed")
-sys.exit(0 if all(results) else 1)
+node = None
+
+
+def play(scenario):
+    """Starts the node, runs the checks and exits with their result."""
+    global node
+    shutil.copy(CORE, NODE_CORE)
+    prepare()
+    node = start_node()
+    time.sleep(2)
+    if node.poll() is not None:
+        raise SystemExit(open(os.path.join(WORK, "node.log")).read())
+    try:
+        scenario()
+    finally:
+        node.kill()
+        if not results or not all(results):
+            # Leave the runner its network, then say what happened.
+            kill_image(HELPER)
+            kill_image(CORE)
+            if os.path.exists(APP):
+                print("SESSION status", json.dumps(app("status"), ensure_ascii=False))
+            logs()
+    print(f"SESSION {sum(results)} of {len(results)} checks passed")
+    sys.exit(0 if all(results) else 1)
+
+
+if __name__ == "__main__":
+    play(session)

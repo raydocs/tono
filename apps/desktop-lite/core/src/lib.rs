@@ -17,8 +17,15 @@ pub use account::{Account, AccountView};
 pub use segue_client::Phase;
 pub use session::{SERVICE, Session, copy};
 
-/// The tunnel interface `tono-core` names in the document it compiles.
+/// The tunnel interface; the helper writes this name into the document.
 pub const TUNNEL: &str = if cfg!(target_os = "macos") {
+    "utun198"
+} else {
+    "Tono Lite"
+};
+
+/// The released app's tunnel. Both may be installed, one can be connected.
+const RELEASED_TUNNEL: &str = if cfg!(target_os = "macos") {
     "utun199"
 } else {
     "Tono"
