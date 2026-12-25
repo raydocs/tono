@@ -576,6 +576,33 @@ jobs:
         with:
           name: sing-box-windows-ci-${{ github.sha }}
           path: ${{ runner.temp }}/real-core
+      - name: "Temporary diagnosis: the Tono interface row after a killed core"
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'row'; New-Item -ItemType Directory $dir | Out-Null
+          curl.exe -sSL -o "$dir/old.zip" https://github.com/SagerNet/sing-box/releases/download/v1.15.0-alpha.12/sing-box-1.15.0-alpha.12-windows-amd64.zip
+          Expand-Archive "$dir/old.zip" "$dir/old"
+          $cores = [ordered]@{
+            'alpha.12' = (Get-ChildItem "$dir/old" -Recurse -Filter sing-box.exe).FullName
+            'beta.6' = (Join-Path $env:RUNNER_TEMP 'real-core/sing-box-x86_64-pc-windows-msvc.exe')
+          }
+          '{"log":{"level":"info"},"inbounds":[{"type":"tun","tag":"t","interface_name":"Tono","address":["198.18.0.1/30"],"auto_route":true,"strict_route":false}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"auto_detect_interface":true}}' | Set-Content "$dir/c.json"
+          function Show($when) {
+            $rows = Get-NetAdapter -IncludeHidden | Where-Object Name -like 'Tono*' | ForEach-Object { "$($_.Name) oper=$([int]$_.ifOperStatus)/$($_.Status) hidden=$($_.Hidden) $($_.PnPDeviceID)" }
+            $pnp = Get-PnpDevice | Where-Object InstanceId -like 'SWD\WINTUN*' | ForEach-Object { "$($_.Status) present=$($_.Present) $($_.Problem)" }
+            Write-Host "$when | rows: $($rows -join '; ') | pnp: $($pnp -join '; ')"
+          }
+          foreach ($name in $cores.Keys) {
+            foreach ($round in 1, 2) {
+              $core = Start-Process $cores[$name] -ArgumentList 'run', '-c', "$dir/c.json" -PassThru -RedirectStandardError "$dir/$name-$round.log"
+              Start-Sleep 4
+              Show "$name round $round running"
+              Stop-Process -Id $core.Id -Force
+              foreach ($wait in 0, 3, 7) { Start-Sleep $wait; Show "$name round $round killed, +$wait s" }
+            }
+            Get-Content "$dir/$name-1.log" | Select-Object -First 6
+          }
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version
       - name: Connect, recover and disconnect with the pinned core
         working-directory: apps/windows/service
         shell: pwsh
