@@ -211,6 +211,12 @@ prepare_node = s.prepare
 
 def prepare():
     prepare_node()
+    if not s.WINDOWS:
+        # session.py's copy left its installation id. Without a certificate
+        # each build is a different program to the keychain, which would ask
+        # at the screen before showing it to this one.
+        while subprocess.run(["security", "delete-generic-password", "-s", "Tono Lite"], capture_output=True).returncode == 0:
+            pass
     s.CORE = installed
 
 

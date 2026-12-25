@@ -5,6 +5,7 @@
 - `windows.iss`：Inno Setup 脚本，生成 `TonoLite-test-<版本>-setup.exe`。
 - `macos.sh`：生成 `TonoLite-test-<版本>.pkg`，需要 Apple 芯片和 macOS 14 以上。
 - 两个安装包都没有正式签名。Windows 会提示“未知发布者”；macOS 要在“系统设置 → 隐私与安全性”里放行一次。
+  没有证书时，macOS 把每个新版本当成另一个程序，装新版后钥匙串会问一次是否允许读取登录信息。
 - Windows 后台平时只认同一发布者签名的程序。测试包用 `unsigned-test-package` 编译，改为只认
   Program Files 里同一个文件夹中的未签名程序。正式版本不要打开它。
 
