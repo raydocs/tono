@@ -40,7 +40,7 @@ results = []
 
 
 def run(*command, check=True):
-    done = subprocess.run(command, capture_output=True, text=True, errors="replace")
+    done = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
     if check and done.returncode:
         raise SystemExit(f"{command}: {done.stdout}{done.stderr}")
     return done.stdout
@@ -197,6 +197,8 @@ def prepare():
     card = network_card()
     print("SESSION card", card)
     if WINDOWS:
+        # Otherwise a second address turns DHCP off and the runner goes dark.
+        run("netsh", "interface", "ipv4", "set", "interface", card, "dhcpstaticipcoexistence=enabled")
         run("powershell", "-NoProfile", "-Command",
             f"New-NetIPAddress -InterfaceAlias '{card}' -IPAddress {NODE} -PrefixLength 32 -SkipAsSource $true")
         time.sleep(4)
@@ -294,6 +296,9 @@ try:
 finally:
     node.kill()
     if not results or not all(results):
+        # Leave the runner its network, then say what happened.
+        kill_image(HELPER)
+        kill_image(CORE)
         print("SESSION status", json.dumps(app("status"), ensure_ascii=False))
         logs()
 print(f"SESSION {sum(results)} of {len(results)} checks passed")
