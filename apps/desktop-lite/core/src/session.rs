@@ -151,18 +151,32 @@ impl Session {
 
     fn physical_interface(&self) -> Result<String, String> {
         let mut last = self.interface.lock().unwrap_or_else(|p| p.into_inner());
-        let current = netdev::get_default_interface().ok().map(|interface| {
-            // sing-box binds by the connection name on Windows, by the BSD
-            // name on macOS.
-            match interface.friendly_name {
-                Some(name) if cfg!(windows) => name,
-                _ => interface.name,
-            }
-        });
+        let current = netdev::get_default_interface().ok().map(name);
         if let Some(name) = current.filter(|name| name != TUNNEL) {
             *last = Some(name);
+        } else {
+            // The tunnel has the default route. The card that carries it
+            // still has its router; after a move that may be another card.
+            let cards: Vec<String> = netdev::get_interfaces()
+                .into_iter()
+                .filter(|card| card.is_up() && card.gateway.is_some())
+                .map(name)
+                .filter(|name| name != TUNNEL)
+                .collect();
+            if !last.as_ref().is_some_and(|name| cards.contains(name)) {
+                *last = cards.into_iter().next().or(last.take());
+            }
         }
         last.clone().ok_or_else(|| "没有找到可用的网络".to_owned())
+    }
+}
+
+/// sing-box binds by the connection name on Windows, by the BSD name on
+/// macOS.
+fn name(interface: netdev::Interface) -> String {
+    match interface.friendly_name {
+        Some(name) if cfg!(windows) => name,
+        _ => interface.name,
     }
 }
 

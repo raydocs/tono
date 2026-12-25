@@ -295,7 +295,9 @@ def memory():
 def window():
     """The signed-in, connected window, for the log."""
     measure = os.path.join(os.path.dirname(os.path.abspath(__file__)), "measure.py")
-    print(run(sys.executable, measure, "lite-connected", APP, "--runs", "1", "--idle", "3", check=False))
+    # ENV names the test account server; without it the app asks the real one.
+    subprocess.run([sys.executable, measure, "lite-connected", APP, "--runs", "1", "--idle", "3"],
+                   env=ENV, timeout=60)
     if os.path.exists("lite-connected-window.png"):
         with open("lite-connected-window.png", "rb") as file:
             print("CONNECTED", base64.b64encode(file.read()).decode())
