@@ -83,6 +83,11 @@ LOCAL_GUARD_CIDRS: tuple[str, ...] = (
 )
 
 
+# Xray's own Hysteria 2 inbound, which replaces the separate tono-hy2 service.
+# The exit agent finds it by this tag and installs the accounts over the API.
+HY2_INBOUND_TAG = "tono-hy2"
+
+
 class Unsupported(RuntimeError):
     """The configuration is not the shape this knows how to edit."""
 
@@ -306,12 +311,60 @@ def with_node_home(config: dict) -> dict:
     return result
 
 
+def with_hysteria(config: dict, hy2: dict) -> dict:
+    """Serve hy2 from Xray (v26.12.22 or later) with the old service's settings.
+
+    `hy2` is what upgrade-tono-xray.sh read from the node: listen address, port,
+    certificate paths, masquerade site and bandwidth. The inbound starts without accounts,
+    which refuses everyone, until the exit agent installs the roster.
+    """
+    result = with_metering(config)
+    result["inbounds"] = [
+        inbound for inbound in result["inbounds"]
+        if not (isinstance(inbound, dict) and inbound.get("tag") == HY2_INBOUND_TAG)
+    ]
+    result["inbounds"].append({
+        "tag": HY2_INBOUND_TAG,
+        "listen": hy2["listen"],
+        "port": hy2["port"],
+        "protocol": "hysteria",
+        "settings": {"version": 2, "clients": []},
+        "streamSettings": {
+            "network": "hysteria",
+            "security": "tls",
+            "tlsSettings": {
+                "alpn": ["h3"],
+                # The hysteria service refuses a name its certificate lacks.
+                "rejectUnknownSni": True,
+                "certificates": [{
+                    "certificateFile": hy2["certificate"], "keyFile": hy2["key"],
+                }],
+            },
+            "hysteriaSettings": {
+                "version": 2,
+                "masquerade": {"type": "proxy", "url": hy2["masquerade"], "rewriteHost": True},
+            },
+            "finalmask": {"quicParams": {
+                # As `ignoreClientBandwidth`: true never lets a client pick its rate.
+                **({"congestion": "bbr"} if hy2["ignoreClientBandwidth"] else {}),
+                "brutalUp": f"{hy2['upMbps']} mbps",
+                "brutalDown": f"{hy2['downMbps']} mbps",
+            }},
+        },
+    })
+    return result
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--node-home",
         action="store_true",
         help="also enforce RoutingService, AsIs DNS, and ^h: home-blackhole static guards",
+    )
+    parser.add_argument(
+        "--hysteria", metavar="JSON",
+        help="also serve Hysteria 2 from Xray, with the settings in this file",
     )
     args = parser.parse_args(argv)
 
@@ -323,6 +376,9 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(2)
     try:
         updated = with_node_home(config) if args.node_home else with_metering(config)
+        if args.hysteria:
+            with open(args.hysteria, encoding="utf-8") as handle:
+                updated = with_hysteria(updated, json.load(handle))
     except Unsupported as error:
         print(f"refusing: {error}", file=sys.stderr)
         raise SystemExit(2)

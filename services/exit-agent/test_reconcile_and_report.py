@@ -2050,6 +2050,103 @@ class Hy2Sessions(unittest.TestCase):
         self.assertEqual(self.run_round(state_path, {self.label: 111}), ([], False, False))
 
 
+class XrayHy2Inbound(unittest.TestCase):
+    """The hy2 inbound inside Xray, against outputs of the official v26.12.22."""
+
+    ALICE = Hy2Sessions.ALICE
+    BOB = Hy2Sessions.BOB
+    COMMANDS = {"add_user": "adu", "remove_user": "rmu", "list_users": "inbounduser"}
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = Path(directory.name) / "config.json"
+        self.config.write_text(json.dumps({"inbounds": [{"tag": agent.HY2_INBOUND_TAG}]}))
+        self.users: dict[str, int] = {}
+        self.added: list[dict] = []
+        self.removed: list[str] = []
+        self.broken = ""
+        for patcher in (
+            patch.dict(agent.os.environ, {"TONO_XRAY_CONFIG": str(self.config)}),
+            patch.object(agent, "run_xray", side_effect=self.xray),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def xray(self, _binary: Path, arguments: list[str]):
+        verb, out = arguments[1], ""
+        if verb == "inbounduser":
+            self.assertIn(f"--tag={agent.HY2_INBOUND_TAG}", arguments)
+            out = json.dumps({"users": [
+                {"email": label, **({"level": level} if level else {})}
+                for label, level in self.users.items()]})
+        elif verb == "rmu":
+            ok = self.broken != "rmu"
+            if ok:
+                self.users.pop(arguments[-1])
+                self.removed.append(arguments[-1])
+            out = f"Removed {int(ok)} user(s) in total."
+        elif verb == "adu":
+            inbound = json.loads(Path(arguments[-1]).read_text())["inbounds"][0]
+            self.assertEqual((inbound["tag"], inbound["protocol"]), (agent.HY2_INBOUND_TAG, "hysteria"))
+            client = inbound["settings"]["clients"][0]
+            self.added.append(client)
+            self.users[client["email"]] = client["level"]
+            out = "result: ok\nAdded 1 user(s) in total."
+        return agent.subprocess.CompletedProcess(arguments, int(self.broken == verb == "inbounduser"), out, "")
+
+    def sync(self, *roster: dict) -> None:
+        agent.reconcile_xray_hy2(Path("/xray"), self.COMMANDS, "127.0.0.1:10085", list(roster))
+
+    def label(self, entry: dict) -> str:
+        return agent.client_label(entry["userId"], entry["deviceId"], entry["clientUUID"])
+
+    def test_the_inbound_follows_the_roster_and_is_not_counted_by_default(self) -> None:
+        self.users["added-by-hand"] = 0
+        self.sync(self.ALICE, self.BOB)
+        self.assertEqual({client["level"] for client in self.added}, {agent.HY2_UNCOUNTED_LEVEL})
+        self.assertEqual(self.added[0]["auth"], self.ALICE["clientUUID"])
+        self.sync(self.ALICE)
+        self.assertEqual(self.removed, [self.label(self.BOB)])
+        self.assertEqual(set(self.users), {self.label(self.ALICE), "added-by-hand"})
+        self.assertEqual(len(self.added), 2)
+
+    def test_changing_the_metering_switch_never_reinstalls_a_connected_account(self) -> None:
+        self.sync(self.ALICE)
+        with patch.dict(agent.os.environ, {"TONO_HY2_METERING": "1"}):
+            self.sync(self.ALICE, self.BOB)
+        self.assertEqual(self.removed, [])
+        self.assertEqual(self.users, {self.label(self.ALICE): agent.HY2_UNCOUNTED_LEVEL,
+                                      self.label(self.BOB): 0})
+
+    def test_a_failed_removal_or_listing_is_a_refusal(self) -> None:
+        self.sync(self.ALICE, self.BOB)
+        self.broken = "rmu"
+        with self.assertRaisesRegex(agent.Refusal, "removing .* from hy2 failed"):
+            self.sync(self.ALICE)
+        self.broken = "inbounduser"
+        with self.assertRaisesRegex(agent.Refusal, "could not be listed"):
+            self.sync(self.ALICE)
+
+    def test_a_node_without_the_inbound_is_left_alone(self) -> None:
+        self.config.write_text(json.dumps({"inbounds": [{"tag": "tono-vless"}]}))
+        self.sync(self.ALICE)
+        self.config.unlink()
+        self.sync(self.ALICE)
+        agent.run_xray.assert_not_called()
+        self.config.write_text("{")
+        with self.assertRaisesRegex(agent.Refusal, "what serves hy2"):
+            self.sync(self.ALICE)
+
+    def test_the_old_services_switches_do_nothing_once_xray_serves_hy2(self) -> None:
+        with patch.object(agent, "HY2_AUTH_ALLOWLIST", self.config), \
+                patch.dict(agent.os.environ, {"TONO_HY2_KICK_REVOKED": "1", "TONO_HY2_METERING": "1"}):
+            self.assertFalse(agent.hy2_switch("TONO_HY2_KICK_REVOKED"))
+            self.assertFalse(agent.hy2_switch("TONO_HY2_METERING"))
+            self.config.write_text("{}")
+            self.assertTrue(agent.hy2_switch("TONO_HY2_KICK_REVOKED"))
+
+
 class Labels(unittest.TestCase):
     def test_the_label_written_is_the_label_the_control_plane_issues(self) -> None:
         # The control plane hands out `u:<userId>` and the fleet audit counts

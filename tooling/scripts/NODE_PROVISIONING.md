@@ -78,3 +78,48 @@ nonnegative integer) writes a complete private Clash VLESS Reality Vision fragme
 using `catalogName` and `publicServer`, and a redacted diff with
 `requiresHumanCASConfirmation=true` and `published=false`. Human CAS confirmation and
 publication are deliberately separate and no API or Cloudflare call exists here.
+
+## Upgrading a deployed exit to Xray v26.12.22
+
+Do this only when no supported customer build still ships a sing-box older than
+1.15.0-beta.5. From v26.9.8 Xray refuses their Reality handshake, so they lose the
+exit completely. `tooling/ops/xray-compat/shipped-cores.txt` lists what customers
+run and `check_compat.py` tests it. Changing a live node needs the owner's go-ahead.
+
+One node at a time:
+
+1. Put the current `reconcile_and_report.py` on the node. The script refuses an older one.
+2. If `/opt/tono-xray/current` is a directory, not a link, first run
+   `remote/migrate-node-to-release-layout.sh`.
+3. Copy `remote/upgrade-tono-xray.sh`, `remote/exit_metering_config.py` and the official
+   release zip to one root-only directory on the node.
+4. `./upgrade-tono-xray.sh status`, then
+   `./upgrade-tono-xray.sh apply --artifact Xray-linux-64.zip --clients-ready`.
+5. Connect with a real client over Reality, and over hy2 and a residential line where
+   the node has them. Watch the node for a day before the next one.
+6. To undo: `./upgrade-tono-xray.sh rollback`.
+
+`apply` checks the digest, builds the new release beside the old one, tests its
+configuration, runs one last agent round, switches, and waits until Xray listens,
+answers its API and holds its accounts again. If any of that fails it goes back by
+itself (exit 1). Exit 2 means going back failed as well: fix the node by hand at
+once. Reality sessions drop once and reconnect.
+
+When every node is done, set `XRAY_VERSION` and the digests in `provision-tono-node.py`
+and `provision-reality-node.rb` to the ones in `upgrade-tono-xray.sh`.
+
+### Hysteria 2 inside Xray (`--move-hy2`): works, not recommended yet
+
+It replaces `tono-hy2.service`, keeps the certificate clients pin, and enforces
+revocation without `TONO_HY2_KICK_REVOKED`. hy2 bytes stay uncounted unless
+`TONO_HY2_METERING=1`, which needs the owner's consent and applies after the next
+Xray restart. Two reasons to keep the separate service on v26.12.22:
+
+- Removing an account leaves its QUIC connection open but dead, and restoring the
+  account does not revive it. A customer who tops up an exhausted quota stays offline
+  on hy2 until they reconnect. With the separate service the connection is closed and
+  the client reconnects on its own.
+- It costs more CPU per byte and is not faster.
+
+Restarting either hy2 server leaves connected hy2 clients stuck for up to 30 seconds,
+the QUIC idle timeout, because neither tells them that it is going away.

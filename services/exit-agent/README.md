@@ -273,6 +273,10 @@ hy2 sessions; Xray is untouched. The API alone changes nothing for customers.
   catches up, except for bytes lost when hysteria restarts between readings.
   `--hy2-roster-only` nodes report no usage, so this has no effect there.
 
+Where Xray serves hy2 itself (`upgrade-tono-xray.sh --move-hy2`) there is no
+allowlist, stats API or kick: the agent keeps the inbound's accounts equal to the
+roster, and `TONO_HY2_METERING` decides whether newly installed ones are counted.
+
 Turn them on one node at a time. To undo, unset the variables; the API may stay.
 
 ### Existing hy2 nodes without an exit-agent (G2 only)

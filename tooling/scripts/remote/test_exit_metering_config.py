@@ -265,6 +265,22 @@ class NodeHomeStaticTopology(unittest.TestCase):
         with self.assertRaises(module.Unsupported):
             module.with_node_home(bad_tag)
 
+    def test_hysteria_is_added_once_without_accounts_and_keeps_the_rest(self) -> None:
+        settings = {"listen": "::", "port": 8443, "certificate": "/c.pem", "key": "/k.pem",
+                    "masquerade": "https://front.test/", "ignoreClientBandwidth": True,
+                    "upMbps": 300, "downMbps": 200}
+        base = module.with_node_home(deployed_shape())
+        once = module.with_hysteria(base, settings)
+        self.assertEqual(module.with_hysteria(once, settings), once)
+        *others, hy2 = once["inbounds"]
+        self.assertEqual(others, base["inbounds"])
+        self.assertEqual((hy2["tag"], hy2["listen"], hy2["port"]), ("tono-hy2", "::", 8443))
+        # No account and no shared password: nobody gets in before the agent runs.
+        self.assertEqual(hy2["settings"]["clients"], [])
+        self.assertNotIn("auth", hy2["streamSettings"]["hysteriaSettings"])
+        self.assertEqual(hy2["streamSettings"]["finalmask"]["quicParams"],
+                         {"congestion": "bbr", "brutalUp": "300 mbps", "brutalDown": "200 mbps"})
+
 
 if __name__ == "__main__":
     unittest.main()
