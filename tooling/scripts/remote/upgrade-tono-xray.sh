@@ -27,56 +27,11 @@ VERSION="v26.12.22"
 SHA256_X86_64="70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
 SHA256_AARCH64="8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6"
 
-SERVICE="tono-xray.service"
-SERVICE_USER="tono-xray"
-ROOT="/opt/tono-xray"
 HY2_SERVICE="tono-hy2.service"
 HY2_ROOT="/opt/tono-hy2"
-AGENT="/opt/tono-exit-agent/reconcile_and_report.py"
-AGENT_SERVICE="tono-exit-agent.service"
-AGENT_TIMER="tono-exit-agent.timer"
-API="127.0.0.1:10085"
-LOCK="/run/lock/tono-xray-upgrade.lock"
-SETTLE=${TONO_UPGRADE_SETTLE_SEC:-3}
 HERE=$(cd "$(dirname "$0")" && pwd)
-
-# A dropped SSH session must not stop the script half way through a switch.
-say() { printf 'upgrade-tono-xray: %s\n' "$1" || true; }
-fail() { printf 'upgrade-tono-xray: %s\n' "$1" >&2; exit 1; }
-
-current_release() { readlink -f "$ROOT/current"; }
-
-# Accounts an inbound holds; prints nothing when it cannot be asked.
-accounts() {
-  "$ROOT/current/xray" api inbounduser --server="$API" --tag="$1" 2>/dev/null |
-    python3 -c '
-import json, sys
-try:
-    document = json.load(sys.stdin)
-except ValueError:
-    raise SystemExit(0)
-print(len(document.get("users") or document.get("user") or []))' || true
-}
-
-# Reads one fact from a release's config.json.
-config_fact() {
-  python3 - "$1" "$2" <<'PY'
-import json, sys
-config = json.load(open(sys.argv[1], encoding="utf-8"))
-inbounds = config.get("inbounds") or []
-rules = (config.get("routing") or {}).get("rules") or []
-vless = [i for i in inbounds if i.get("protocol") == "vless"]
-hy2 = [i for i in inbounds if i.get("tag") == "tono-hy2"]
-if sys.argv[2] in ("tag", "port") and len(vless) != 1:
-    raise SystemExit("expected exactly one vless inbound")
-print({
-    "tag": lambda: vless[0].get("tag") or "",
-    "port": lambda: vless[0]["port"],
-    "hy2-port": lambda: hy2[0]["port"] if hy2 else "",
-    "node-home": lambda: "yes" if any(r.get("ruleTag") == "tono-home-catchall" for r in rules) else "",
-}[sys.argv[2]]())
-PY
-}
+# shellcheck source=tooling/scripts/remote/tono-node-lib.sh
+source "$HERE/tono-node-lib.sh"
 
 # The old service's settings, from the template manage-tono-hy2-node.sh writes.
 # Anything it does not recognise is refused rather than guessed.
@@ -109,50 +64,8 @@ json.dump({
 PY
 }
 
-agent_installed() { systemctl cat "$AGENT_TIMER" >/dev/null 2>&1; }
-
-pause_agent() {
-  agent_installed || return 0
-  systemctl stop "$AGENT_TIMER"
-  # One last round, so usage since the previous one is not lost to the restart.
-  systemctl start "$AGENT_SERVICE" >/dev/null 2>&1
-}
-
-# Xray forgets every account when it restarts; the agent puts them back.
-resume_agent() {
-  agent_installed || return 0
-  local status=0
-  systemctl start "$AGENT_SERVICE" >/dev/null 2>&1 || status=1
-  systemctl start "$AGENT_TIMER" || status=1
-  return $status
-}
-
 switch_to() {
   ln -sfn "$1" "$ROOT/current.new" && mv -Tf "$ROOT/current.new" "$ROOT/current"
-}
-
-wait_listening() {
-  local flag=$1 port=$2 _
-  for _ in $(seq 1 50); do
-    if systemctl is-active --quiet "$SERVICE" &&
-       ss -H "-ln$flag" "sport = :$port" 2>/dev/null | grep -q .; then return 0; fi
-    sleep 0.2
-  done
-  return 1
-}
-
-# The running release serves its ports, stays up and answers its API.
-healthy() {
-  local config="$ROOT/current/config.json" port hy2_port pid
-  port=$(config_fact "$config" port) || return 1
-  hy2_port=$(config_fact "$config" hy2-port) || return 1
-  wait_listening t "$port" || { say "Xray does not listen on TCP $port"; return 1; }
-  [[ -z $hy2_port ]] || wait_listening u "$hy2_port" || { say "Xray does not listen on UDP $hy2_port"; return 1; }
-  pid=$(systemctl show "$SERVICE" -p MainPID --value)
-  sleep "$SETTLE"
-  systemctl is-active --quiet "$SERVICE" && [[ $(systemctl show "$SERVICE" -p MainPID --value) == "$pid" ]] ||
-    { say "Xray did not stay running"; return 1; }
-  "$ROOT/current/xray" api statsquery --server="$API" >/dev/null 2>&1 || { say "the management API does not answer"; return 1; }
 }
 
 # Back to release $1; $2 is "yes" when tono-hy2.service must serve hy2 again.
@@ -217,7 +130,6 @@ apply() {
   esac
   [[ $(sha256sum "$artifact" | awk '{print $1}') == "$expected" ]] || fail "the artifact is not the pinned $VERSION release"
 
-  [[ -L $ROOT/current ]] || fail "$ROOT/current is not a release link"
   old=$(current_release)
   [[ -x $old/xray && -f $old/config.json && ! -L $old/config.json ]] || fail "the deployed release has no config.json beside xray"
   systemctl is-active --quiet "$SERVICE" || fail "$SERVICE is not running; repair it before upgrading"
@@ -228,6 +140,16 @@ apply() {
     grep -q '^HY2_INBOUND_TAG = ' "$AGENT" 2>/dev/null || fail "update $AGENT first"
   elif [[ $move_hy2 == yes ]]; then
     fail "--move-hy2 needs tono-exit-agent, which installs the hy2 accounts"
+  fi
+
+  # Nodes installed by hand have a directory here. Moving it beside the releases
+  # changes nothing for the running Xray and gives rollback a place to go.
+  if [[ ! -L $ROOT/current ]]; then
+    old="$ROOT/releases/before-links"
+    [[ ! -e $old ]] || fail "$old already exists; check this node by hand"
+    install -d -m 0755 -o root -g root "$ROOT/releases"
+    mv -T "$ROOT/current" "$old"
+    ln -s "$old" "$ROOT/current" || { mv -T "$old" "$ROOT/current"; fail "$ROOT/current could not become a link; nothing was changed"; }
   fi
 
   new="$ROOT/releases/$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
@@ -280,7 +202,7 @@ PY
   trap '' HUP PIPE
   # The agent has to put every account back afterwards, so prove it works first.
   if ! pause_agent; then
-    systemctl start "$AGENT_TIMER" || true
+    resume_agent || true
     fail "$AGENT_SERVICE already fails on this node; repair it first. Nothing was changed"
   fi
   before=$(accounts "$tag")
@@ -302,15 +224,10 @@ PY
   fi
   trap - EXIT
   say "on $VERSION with ${after:-unknown} accounts (before: ${before:-unknown})${hy2_after:+, hy2 $hy2_after}"
-  say "now connect with a real client; to undo: $0 rollback"
+  say "now connect with a real client; to undo, run this script with rollback"
 }
 
-[[ $(id -u) == 0 ]] || fail "must run as root"
-for name in awk grep install python3 readlink sha256sum ss systemctl flock; do
-  command -v "$name" >/dev/null 2>&1 || fail "$name is required"
-done
-exec 9>"$LOCK"
-flock -n 9 || fail "another upgrade is running on this node"
+require_node awk grep install python3 readlink sha256sum ss systemctl flock
 mode=${1:-}
 shift || true
 case "$mode" in
