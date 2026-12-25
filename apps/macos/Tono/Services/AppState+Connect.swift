@@ -1906,7 +1906,7 @@ extension AppState {
     /// every open connection, DIRECT ones included, so a shorter blip must not
     /// cost that. PF keeps blocking the protected scope meanwhile, which is why
     /// the wait is bounded.
-    static let exitUnreachableHoldSeconds: TimeInterval = 0
+    static let exitUnreachableHoldSeconds: TimeInterval = 30
 
     /// Consecutive ticks the owned TUN must stay absent before the monitor
     /// fails closed on it. Runtime replacements (node switch, config reload,
