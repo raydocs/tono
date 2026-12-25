@@ -13,10 +13,10 @@ publish = false
 [workspace.dependencies]
 # raydocs/segue-app branch claude/project-thread-gt96jz, the same commit
 # tono-segue-core pins. Move both to a main commit once that merges.
-segue-app-core = { git = "https://github.com/raydocs/segue-app", rev = "b23afd087f47307905c9484b0e8d88f4cf59887a" }
-segue-client = { git = "https://github.com/raydocs/segue-app", rev = "b23afd087f47307905c9484b0e8d88f4cf59887a" }
-segue-helper = { git = "https://github.com/raydocs/segue-app", rev = "b23afd087f47307905c9484b0e8d88f4cf59887a" }
-segue-service = { git = "https://github.com/raydocs/segue-app", rev = "b23afd087f47307905c9484b0e8d88f4cf59887a" }
+segue-app-core = { git = "https://github.com/raydocs/segue-app", rev = "1631b63e16c60a5eb1cae97c2dfeb73b1ad26bfa" }
+segue-client = { git = "https://github.com/raydocs/segue-app", rev = "1631b63e16c60a5eb1cae97c2dfeb73b1ad26bfa" }
+segue-helper = { git = "https://github.com/raydocs/segue-app", rev = "1631b63e16c60a5eb1cae97c2dfeb73b1ad26bfa" }
+segue-service = { git = "https://github.com/raydocs/segue-app", rev = "1631b63e16c60a5eb1cae97c2dfeb73b1ad26bfa" }
 serde_json = "1"
 tono-core = { path = "../windows/crates/tono-core" }
 tono-lite-core = { path = "core" }

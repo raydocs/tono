@@ -1,15 +1,19 @@
-//! What the light app does, without a window: read a profile, compile it to
-//! the sing-box document, hand that to the privileged helper and arm it.
+//! What the light app does, without a window: sign in, fetch the routes,
+//! compile the chosen one to the sing-box document, hand that to the
+//! privileged helper and arm it.
 //!
-//! The helper speaks Segue's service protocol, so `segue-app-core` supplies
-//! the client, the generations and the state the window shows.
+//! `tono-core` supplies the account API and the catalog checks. The helper
+//! speaks Segue's service protocol, so `segue-app-core` supplies the client,
+//! the generations and the state the window shows.
 
 #![forbid(unsafe_code)]
 
-mod profile;
+mod account;
+mod cloud;
 mod session;
+mod vault;
 
-pub use profile::{Profile, ProfileError, default_path};
+pub use account::{Account, AccountView};
 pub use segue_client::Phase;
 pub use session::{SERVICE, Session, copy};
 

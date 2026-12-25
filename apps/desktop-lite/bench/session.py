@@ -2,7 +2,8 @@
 
 python session.py <folder with TonoLite, tono-lite-helper and sing-box>
 
-A second sing-box plays the node and the residential gateway, on an address
+TonoLite is a debug build: only that one signs in at a server on this machine,
+which this script plays. A second sing-box plays the node and the residential gateway, on an address
 that is public for tono-core and added to this machine's own network card.
 Whatever asks for an AI name or address through the gateway reaches a local
 page that answers "home", so an answer shows which way the request went.
@@ -10,6 +11,7 @@ Every key and password is made here for this run. Changes the firewall and
 DNS, needs administrator or root: only for a hosted CI runner.
 """
 
+import hashlib
 import http.server
 import json
 import os
@@ -22,6 +24,8 @@ import threading
 import time
 import urllib.request
 
+import psutil
+
 WINDOWS = sys.platform == "win32"
 FOLDER = os.path.abspath(sys.argv[1])
 EXE = ".exe" if WINDOWS else ""
@@ -31,6 +35,8 @@ STATE = os.path.join(WORK, "state")
 
 NODE = "9.9.9.9"
 HOME = "8.8.4.4"
+EMAIL, CODE = "user@tono.example", "123456"
+ROUTES = {"Fixture": 8443, "Fixture B": 8444}
 AI_NAME = "claude.ai"
 AI_ADDRESS = "160.79.104.10"
 UUID = "11111111-1111-4111-8111-111111111111"
@@ -65,6 +71,53 @@ def page(port, answer):
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
+class Accounts(http.server.BaseHTTPRequestHandler):
+    """The account server: one account, tokens that work once, one catalog."""
+
+    catalog = None
+    token = None
+    issued = 0
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        path = self.path.removeprefix("/api/v1/auth/")
+        if path == "email/start":
+            return self.answer(200, {"challengeId": "c1", "expiresIn": 600, "message": "sent"})
+        if path == "email/verify" and body["code"] == CODE:
+            return self.answer(200, {"auth": {**self.tokens(), "user": {"id": "u1", "email": EMAIL}}})
+        if path == "email/verify":
+            return self.answer(401, {"error": {"code": "INVALID_OR_EXPIRED_CODE", "message": "no"}})
+        if path == "refresh" and Accounts.token and body["refreshToken"] == Accounts.token:
+            return self.answer(200, self.tokens())
+        if path == "logout" and self.known():
+            Accounts.token = None
+            return self.answer(200, {"ok": True})
+        self.answer(401, {"error": {"code": "UNAUTHORIZED", "message": "no"}})
+
+    def do_GET(self):
+        if self.path == "/api/v1/exit-catalog" and self.known():
+            return self.answer(200, Accounts.catalog)
+        self.answer(401, {"error": {"code": "UNAUTHORIZED", "message": "no"}})
+
+    def tokens(self):
+        Accounts.issued += 1
+        Accounts.token = f"refresh-{Accounts.issued}"
+        return {"accessToken": f"access-{Accounts.issued}", "refreshToken": Accounts.token}
+
+    def known(self):
+        return self.headers["Authorization"] == f"Bearer access-{Accounts.issued}"
+
+    def answer(self, status, value):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
 def fetch(host, timeout=4):
     """The first bytes of http://host/, or None."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -83,9 +136,9 @@ def opens(host, port=443, timeout=4):
         return False
 
 
-def app(verb):
+def app(*words):
     answer = os.path.join(WORK, "answer.json")
-    subprocess.run([APP, verb, answer], timeout=60, env=ENV)
+    subprocess.run([APP, *words, answer], timeout=60, env=ENV)
     with open(answer, encoding="utf-8") as file:
         return json.load(file)
 
@@ -157,6 +210,7 @@ def prepare():
         raise SystemExit("unexpected key pair order")
     page(18080, "node")
     page(18081, "home")
+    page(18082, "home b")
     card = network_card()
     print("SESSION card", card)
     # The helper's own probe needs a certificate the system trusts, and so do
@@ -166,13 +220,15 @@ def prepare():
     node = {
         "log": {"level": "info"},
         "inbounds": [
-            {"type": "vless", "tag": "node", "listen": NODE, "listen_port": 8443,
-             "users": [{"uuid": UUID, "flow": "xtls-rprx-vision"}],
-             "tls": {"enabled": True, "server_name": "node.example", "reality": {
-                 "enabled": True, "private_key": keys["PrivateKey"], "short_id": ["a1b2"],
-                 "handshake": {"server": "127.0.0.1", "server_port": 14433}}}},
-            {"type": "socks", "tag": "home", "listen": "127.0.0.1", "listen_port": 10001,
-             "users": [{"username": "fixture-user", "password": "fixture-password"}]},
+            *({"type": "vless", "tag": tag, "listen": NODE, "listen_port": port,
+               "users": [{"uuid": UUID, "flow": "xtls-rprx-vision"}],
+               "tls": {"enabled": True, "server_name": "node.example", "reality": {
+                   "enabled": True, "private_key": keys["PrivateKey"], "short_id": ["a1b2"],
+                   "handshake": {"server": "127.0.0.1", "server_port": 14433}}}}
+              for tag, port in zip(("node", "node b"), ROUTES.values())),
+            *({"type": "socks", "tag": tag, "listen": "127.0.0.1", "listen_port": port,
+               "users": [{"username": "fixture-user", "password": "fixture-password"}]}
+              for tag, port in (("home", 10001), ("home b", 10002))),
             {"type": "http", "tag": "tls", "listen": "127.0.0.1", "listen_port": 14433,
              "tls": {"enabled": True, "min_version": "1.3",
                      "certificate": cert.strip().splitlines(), "key": key.strip().splitlines()}},
@@ -182,29 +238,36 @@ def prepare():
                       {"type": "direct", "tag": "internet", "bind_interface": card,
                        "domain_resolver": {"server": "dns", "strategy": "ipv4_only"}}],
         "route": {"default_domain_resolver": "dns", "rules": [
-            {"inbound": ["home"], "domain_suffix": ["gstatic.com"], "action": "route", "outbound": "internet"},
+            {"inbound": ["home", "home b"], "domain_suffix": ["gstatic.com"], "action": "route", "outbound": "internet"},
             {"ip_cidr": ["1.1.1.1/32"], "action": "route", "outbound": "internet"},
             {"inbound": ["home"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 18081},
+            {"inbound": ["home b"], "action": "route", "outbound": "out",
+             "override_address": "127.0.0.1", "override_port": 18082},
             {"inbound": ["node"], "ip_cidr": [f"{HOME}/32"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 10001},
-            {"inbound": ["node"], "action": "route", "outbound": "out",
+            {"inbound": ["node b"], "ip_cidr": [f"{HOME}/32"], "action": "route", "outbound": "out",
+             "override_address": "127.0.0.1", "override_port": 10002},
+            {"inbound": ["node", "node b"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 18080},
         ], "final": "out"},
     }
-    profile = {
-        "nodes": [{
-            "name": "Fixture", "type": "vless", "server": NODE, "port": 8443, "uuid": UUID,
-            "tls": True, "network": "tcp", "servername": "node.example",
-            "client-fingerprint": "chrome", "flow": "xtls-rprx-vision",
-            "reality-opts": {"public-key": keys["PublicKey"], "short-id": "a1b2"}}],
-        "selected": "Fixture",
-        "home_socks5": {"host": HOME, "port": 10001,
-                        "username": "fixture-user", "password": "fixture-password"},
+    # JSON is YAML too.
+    nodes = json.dumps({"proxies": [{
+        "name": name, "type": "vless", "server": NODE, "port": port, "uuid": UUID,
+        "tls": True, "network": "tcp", "servername": "node.example",
+        "client-fingerprint": "chrome", "flow": "xtls-rprx-vision",
+        "reality-opts": {"public-key": keys["PublicKey"], "short-id": "a1b2"},
+    } for name, port in ROUTES.items()]})
+    Accounts.catalog = {
+        "revision": 1, "yaml": nodes, "sha256": hashlib.sha256(nodes.encode()).hexdigest(),
+        "routing": {"homeSocks5": {"host": HOME, "port": 10001,
+                                   "username": "fixture-user", "password": "fixture-password"}},
     }
-    for name, value in (("node.json", node), ("profile.json", profile)):
-        with open(os.path.join(WORK, name), "w", encoding="utf-8") as file:
-            json.dump(value, file)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 18090), Accounts)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    with open(os.path.join(WORK, "node.json"), "w", encoding="utf-8") as file:
+        json.dump(node, file)
     if WINDOWS:
         # Otherwise a second address turns DHCP off and the runner goes dark.
         run("netsh", "interface", "ipv4", "set", "interface", card, "dhcpstaticipcoexistence=enabled")
@@ -216,9 +279,6 @@ def prepare():
 
 
 def memory():
-    import psutil
-
-    total = 0
     for process in psutil.process_iter(["name", "exe"]):
         name = (process.info["name"] or "").lower()
         if process.info["exe"] in (HELPER, CORE) or name.startswith("tono-lite-helper"):
@@ -230,11 +290,25 @@ def memory():
             print("SESSION memory", name, private if isinstance(private, str) else f"{private:.1f} MB")
 
 
+def lost(what, seconds):
+    took = until(lambda: phase() not in ("connected", "off"), 60)
+    expect(f"{what}: the app notices", took is not None and took < seconds, f"{took and round(took, 1)} s")
+    until(lambda: phase() == "protected_offline", 30)
+    expect("AI is blocked by name and address", not opens(AI_NAME) and not opens(AI_ADDRESS))
+    expect("an ordinary site still works", until(lambda: fetch("example.com"), 15) is not None)
+
+
 def session():
     before = opens("api.anthropic.com")
     expect("before: AI and ordinary sites are direct", before and fetch("example.com"))
     helper = start_helper()
     expect("the app reaches the helper", until(lambda: phase() == "off", 15) is not None)
+
+    expect("no connection without an account", app("connect").get("error") == "请先登录")
+    refused = app("sign-in", EMAIL, "000000").get("error")
+    expect("a wrong code is refused", refused == "验证码不对或已过期", refused)
+    account = app("sign-in", EMAIL, CODE).get("account", {})
+    expect("signing in brings the routes", account.get("routes") == list(ROUTES), account)
 
     started = time.monotonic()
     first = app("connect")
@@ -246,19 +320,40 @@ def session():
     expect("an ordinary site stays direct", ordinary and "Example Domain" in ordinary)
     memory()
 
-    print("SESSION -- the node goes away")
+    print("SESSION -- another route while connected")
+    started = time.monotonic()
+    chosen = app("choose", "Fixture B")
+    moved = until(lambda: phase() == "connected" and fetch(AI_NAME) == "home b", 25)
+    expect("AI moves to the other route", moved is not None,
+           f"{time.monotonic() - started:.1f} s, {chosen.get('error', '')}")
+
+    print("SESSION -- the node dies while nothing uses it")
     node.kill()
-    took = until(lambda: phase() not in ("connected", "off"), 60)
-    expect("the app notices", took is not None, f"{took and round(took, 1)} s, {phase()}")
-    until(lambda: phase() == "protected_offline", 30)
-    expect("AI is blocked by name and address", not opens(AI_NAME) and not opens(AI_ADDRESS))
-    expect("an ordinary site still works", until(lambda: fetch("example.com"), 15) is not None)
+    lost("a quiet route", 25)
 
     print("SESSION -- the node comes back and the user reconnects")
     globals()["node"] = start_node()
     app("connect")
     expect("reconnect", until(lambda: phase() == "connected", 25) is not None)
-    expect("AI goes through the home gateway again", fetch(AI_NAME) == "home")
+    expect("the chosen route is remembered", fetch(AI_NAME) == "home b")
+
+    # The machine still answers, the node says nothing: the worst case.
+    print("SESSION -- the node falls silent while AI is in use")
+    stop = threading.Event()
+
+    def use():
+        while not stop.wait(0.5):
+            fetch(AI_NAME)
+
+    threading.Thread(target=use, daemon=True).start()
+    time.sleep(2)
+    psutil.Process(node.pid).suspend()
+    lost("a route in use", 12)
+    stop.set()
+    psutil.Process(node.pid).resume()
+    app("connect")
+    expect("reconnect", until(lambda: phase() == "connected", 25) is not None)
+    expect("AI goes through the home gateway again", fetch(AI_NAME) == "home b")
 
     print("SESSION -- the helper and the core are killed")
     kill_image(HELPER)
@@ -270,8 +365,10 @@ def session():
     helper = start_helper()
     expect("a new helper reconnects by itself", until(lambda: phase() == "connected", 30) is not None)
 
-    last = app("disconnect")
-    expect("disconnect", last.get("phase") == "off", last.get("phase", last))
+    last = app("sign-out")
+    signed_out = Accounts.token is None and not last.get("account", {}).get("email")
+    expect("signing out disconnects and ends the session", last.get("phase") == "off" and signed_out,
+           last.get("phase", last))
     expect("AI is direct again", until(lambda: opens("api.anthropic.com"), 15) is not None)
     expect("an ordinary site is direct", fetch("example.com"))
     if not WINDOWS:
@@ -294,7 +391,7 @@ def logs():
 # Its own copy, so killing the client's core leaves the node alone.
 NODE_CORE = os.path.join(WORK, "node-core" + EXE)
 shutil.copy(CORE, NODE_CORE)
-ENV = {**os.environ, "TONO_LITE_PROFILE": os.path.join(WORK, "profile.json")}
+ENV = {**os.environ, "TONO_LITE_API": "http://127.0.0.1:18090"}
 prepare()
 node = start_node()
 time.sleep(2)

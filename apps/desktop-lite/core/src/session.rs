@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use segue_app_core::account::Account;
 use segue_app_core::app::App;
 use segue_app_core::loopback_proxy;
 use segue_app_core::model::View;
@@ -15,7 +14,8 @@ use segue_client::{Core, Phase};
 use tono_core::config::RuntimePorts;
 use tono_segue_core::{Mode, SingBoxCore, SingBoxInput};
 
-use crate::{Profile, TUNNEL};
+use crate::account::Route;
+use crate::{Account, TUNNEL};
 
 /// Where the helper listens.
 pub const SERVICE: &str = if cfg!(windows) {
@@ -34,23 +34,33 @@ fn transport() -> Transport {
 
 pub struct Session {
     app: Arc<App>,
-    profile: PathBuf,
+    account: Account,
     /// The physical interface of the last connect. While the tunnel is up
     /// the default route is the tunnel's.
     interface: Mutex<Option<String>>,
 }
 
 impl Session {
-    pub fn new(profile: PathBuf) -> Self {
+    /// `None` only when this system cannot set up HTTPS.
+    pub fn open(folder: PathBuf) -> Option<Self> {
+        Some(Self::with(Account::open(folder).ok()?))
+    }
+
+    fn with(account: Account) -> Self {
         Self {
             app: Arc::new(App::with_env(
                 transport(),
                 loopback_proxy::from_env(),
-                Account::unconfigured(),
+                // Segue's account, which this product does not have.
+                segue_app_core::account::Account::unconfigured(),
             )),
-            profile,
+            account,
             interface: Mutex::new(None),
         }
+    }
+
+    pub fn account(&self) -> &Account {
+        &self.account
     }
 
     pub fn view(&self) -> View {
@@ -68,7 +78,7 @@ impl Session {
 
     /// Installs a fresh plan, then arms. A refused plan arms nothing.
     pub async fn connect(&self) -> Result<View, String> {
-        let document = self.plan()?;
+        let document = self.plan(self.account.route().await?)?;
         let request = Envelope::install_bundle(&InstallBundle {
             schema_version: 1,
             kernel_config_json: document,
@@ -94,16 +104,33 @@ impl Session {
         self.app.disconnect().await
     }
 
-    fn plan(&self) -> Result<String, String> {
-        let profile = Profile::load(&self.profile).map_err(|e| e.to_string())?;
+    /// Uses another route from now on. A connection moves to it: the helper
+    /// restarts the core on the new plan and the lock stays closed meanwhile.
+    pub async fn choose(&self, route: &str) -> Result<(), String> {
+        self.account.choose(route)?;
+        if self.view().switch_on {
+            self.connect().await?;
+        }
+        Ok(())
+    }
+
+    /// Disconnects, then forgets the account.
+    pub async fn sign_out(&self) -> Result<(), String> {
+        if self.view().switch_on && self.disconnect().await.switch_on {
+            return Err("还没有断开，请重试".to_owned());
+        }
+        self.account.sign_out().await
+    }
+
+    fn plan(&self, route: Route) -> Result<String, String> {
         let interface = self.physical_interface()?;
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|_| "系统随机数不可用".to_owned())?;
         let input = SingBoxInput {
             mode: Mode::AiHome { interface },
-            nodes: profile.nodes,
-            selected: profile.selected,
-            routing: profile.routing,
+            nodes: route.nodes,
+            selected: route.selected,
+            routing: route.routing,
             controller_secret: STANDARD.encode(secret),
             platform: if cfg!(target_os = "macos") {
                 "macos-arm64"
@@ -160,48 +187,31 @@ pub fn copy(phase: Phase) -> (&'static str, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use crate::account::tests::{account, catalog, one_account};
+    use serde_json::Value;
 
-    fn session(name: &str, text: &str) -> Session {
-        let path = std::env::temp_dir().join(format!("tono-lite-{name}-{}", std::process::id()));
-        std::fs::write(&path, text).unwrap();
-        let session = Session::new(path);
+    #[tokio::test]
+    async fn the_chosen_route_compiles_to_the_admitted_ai_home_document() {
+        let served = Arc::new(Mutex::new((200, catalog(1, true))));
+        let session = Session::with(account("plan", &one_account(served)));
         // A CI sandbox may have no default route.
         *session.interface.lock().unwrap() = Some("Ethernet 7".to_owned());
-        session
-    }
+        let account = session.account();
+        account.send_code("user@tono.example").await.unwrap();
+        account.sign_in("123456").await.unwrap();
+        account.refresh().await.unwrap();
+        account.choose("Fixture Beta").unwrap();
 
-    fn profile() -> Value {
-        let reference: Value = serde_json::from_str(include_str!(
-            "../../../../docs/reports/sing-box-evaluation/migration-m0/reference.json"
-        ))
-        .unwrap();
-        json!({
-            "nodes": reference["input"]["nodes"],
-            "selected": "Fixture Beta",
-            "home_socks5": {"host": "203.0.113.60", "port": 11080,
-                            "username": "fixture-user", "password": "fixture-password"},
-        })
-    }
-
-    #[test]
-    fn a_profile_compiles_to_the_admitted_ai_home_document() {
-        let session = session("good", &profile().to_string());
-        let first: Value = serde_json::from_str(&session.plan().unwrap()).unwrap();
-        assert_eq!(
-            tono_core::three_tier::admit_ai_home_runtime(&first),
-            Ok(true)
-        );
-        let second: Value = serde_json::from_str(&session.plan().unwrap()).unwrap();
-        let secret = |v: &Value| v["experimental"]["clash_api"]["secret"].clone();
-        assert_ne!(secret(&first), secret(&second), "a secret is never reused");
-    }
-
-    #[test]
-    fn a_profile_without_a_home_is_refused() {
-        let mut bad = profile();
-        bad.as_object_mut().unwrap().remove("home_socks5");
-        let session = session("bad", &bad.to_string());
-        assert_eq!(session.plan().unwrap_err(), "配置文件内容不对");
+        let mut secrets = Vec::new();
+        for _ in 0..2 {
+            let route = account.route().await.ok().unwrap();
+            let plan: Value = serde_json::from_str(&session.plan(route).unwrap()).unwrap();
+            assert_eq!(
+                tono_core::three_tier::admit_ai_home_runtime(&plan),
+                Ok(true)
+            );
+            secrets.push(plan["experimental"]["clash_api"]["secret"].clone());
+        }
+        assert_ne!(secrets[0], secrets[1], "a secret is never reused");
     }
 }
