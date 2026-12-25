@@ -141,6 +141,7 @@ def released_connection():
 
 
 def scenario():
+    expect("the released app is installed", os.path.isdir(RELEASED))
     released_before, network_before = released(), network()
     print("SESSION released", released_before, network_before)
 

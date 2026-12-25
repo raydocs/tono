@@ -48,7 +48,7 @@ pkgbuild --root "$root" --component-plist "$work/components.plist" --scripts "$h
 cat > "$work/distribution.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>Tono Lite $version（测试版）</title>
+    <title>Tono Lite ${version}（测试版）</title>
     <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
     <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
     <volume-check><allowed-os-versions><os-version min="14.0"/></allowed-os-versions></volume-check>

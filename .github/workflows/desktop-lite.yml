@@ -255,19 +255,29 @@ jobs:
         if: always() && env.PYTHON != ''
         timeout-minutes: 10
         run: '"$PYTHON" -u apps/desktop-lite/bench/session.py session'
-      - name: Install the released app
-        if: always() && env.PYTHON != ''
+      - name: Install the released app (Windows)
+        if: always() && env.PYTHON != '' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release download v0.0.89 --repo $env:GITHUB_REPOSITORY --pattern 'Tono_*_x64-setup.exe' --dir $env:RUNNER_TEMP
+          $setup = Get-ChildItem "$env:RUNNER_TEMP/Tono_*_x64-setup.exe"
+          $process = Start-Process $setup.FullName '/S' -PassThru
+          if (-not $process.WaitForExit(300000) -or $process.ExitCode -ne 0) {
+            Get-ChildItem $env:ProgramData/Tono* -Recurse -File -Filter *.log | ForEach-Object { "--- $_"; Get-Content $_ -Tail 40 }
+            throw "install failed: $($process.ExitCode)"
+          }
+      - name: Install the released app (macOS)
+        if: always() && env.PYTHON != '' && runner.os == 'macOS'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "$RUNNER_OS" = Windows ]; then
-            gh release download v0.0.89 --repo "$GITHUB_REPOSITORY" --pattern 'Tono_*_x64-setup.exe' --dir released
-            MSYS2_ARG_CONV_EXCL='*' released/Tono_*_x64-setup.exe /S
-          else
-            gh release download tono-macos-0.0.89-build90 --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir released
-            sudo ditto -x -k released/Tono-*.zip /Applications
-          fi
+          gh release download tono-macos-0.0.89-build90 --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir released
+          sudo ditto -x -k released/Tono-*.zip /Applications
       - name: Install, update, connect and uninstall beside the released app
         if: always() && env.PYTHON != ''
         timeout-minutes: 12
