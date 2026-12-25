@@ -197,7 +197,8 @@ async fn connect_recover_and_disconnect_leave_the_adapter_as_it_was() -> Result<
     ensure!(restored?, "disconnect must turn weak host send back on");
     ensure!(forgotten, "a restored setting must not stay recorded");
     eventually("the TUN is gone and the network works", || {
-        // A killed core leaves its interface row registered, but not present.
+        // The removed adapter's row stays registered; the Service must not read it as present,
+        // or it refuses the next update (WIN-GATE-GHOST-TUN).
         let (present, _) = tunnel_rows("Tono")?;
         ensure!(present.is_empty(), "still present: {present:?}");
         let source = answered_from(probe)?;
@@ -206,48 +207,5 @@ async fn connect_recover_and_disconnect_leave_the_adapter_as_it_was() -> Result<
     })
     .await?;
     std::fs::remove_dir_all(&root)?;
-    Ok(())
-}
-
-/// Temporary diagnosis.
-#[test]
-fn row_facts() -> Result<()> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetIfEntry2, GetIpInterfaceEntry, MIB_IF_ROW2, MIB_IPINTERFACE_ROW,
-    };
-    #[link(name = "cfgmgr32")]
-    unsafe extern "system" {
-        fn CM_Locate_DevNodeW(node: *mut u32, id: *const u16, flags: u32) -> u32;
-    }
-    let (present, not_present) = tunnel_rows("Tono")?;
-    println!("FACT rows present={present:?} not_present={not_present:?}");
-    for row in present.iter().chain(&not_present) {
-        let id: Vec<u16> = format!("SWD\\Wintun\\{}", row.guid)
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let mut entry: MIB_IF_ROW2 = std::mem::zeroed();
-            entry.InterfaceLuid.Value = row.luid;
-            let entry_status = GetIfEntry2(&mut entry);
-            let mut ip = Vec::new();
-            for family in [2_u16, 23] {
-                let mut interface: MIB_IPINTERFACE_ROW = std::mem::zeroed();
-                interface.Family = family;
-                interface.InterfaceLuid.Value = row.luid;
-                ip.push((family, GetIpInterfaceEntry(&mut interface), interface.Connected));
-            }
-            let mut node = 0;
-            let located = CM_Locate_DevNodeW(&mut node, id.as_ptr(), 0);
-            let phantom = CM_Locate_DevNodeW(&mut node, id.as_ptr(), 1);
-            println!(
-                "FACT luid={} entry={entry_status} oper={} admin={} flags={:#x} ip={ip:?} devnode={located} phantom={phantom}",
-                row.luid,
-                entry.OperStatus,
-                entry.AdminStatus,
-                entry.InterfaceAndOperStatusFlags._bitfield,
-            );
-        }
-    }
     Ok(())
 }

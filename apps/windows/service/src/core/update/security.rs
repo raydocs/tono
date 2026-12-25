@@ -410,6 +410,8 @@ pub(crate) struct TunnelRow {
     pub(crate) if_index: u32,
     pub(crate) guid: String,
     pub(crate) oper_status: i32,
+    /// Whether IPv4 or IPv6 is bound to it. An unanswered question counts as bound.
+    pub(crate) ip_bound: bool,
     pub(crate) admin_status: i32,
     pub(crate) media_connect_state: i32,
     pub(crate) if_type: u32,
@@ -420,12 +422,13 @@ impl std::fmt::Display for TunnelRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "alias={:?} luid={} ifIndex={} guid={} operStatus={} adminStatus={} mediaConnectState={} type={} description={:?}",
+            "alias={:?} luid={} ifIndex={} guid={} operStatus={} ipBound={} adminStatus={} mediaConnectState={} type={} description={:?}",
             self.alias,
             self.luid,
             self.if_index,
             self.guid,
             self.oper_status,
+            self.ip_bound,
             self.admin_status,
             self.media_connect_state,
             self.if_type,
@@ -434,23 +437,47 @@ impl std::fmt::Display for TunnelRow {
     }
 }
 
-/// `(present, not_present)` among the rows named `name` (exact, ASCII case-insensitive). A row
-/// is present unless Windows reports it `IfOperStatusNotPresent`: a killed Core leaves its
-/// WinTUN device not present while its interface row stays registered.
+/// `(present, not_present)` among the rows named `name` (exact, ASCII case-insensitive). A killed
+/// Core's WinTUN device is removed while its interface row stays registered. Windows reports that
+/// row `IfOperStatusNotPresent`, or, as measured on Server 2025, `IfOperStatusDown` with neither
+/// IP family bound. A live adapter that is only down keeps its IP interfaces.
 pub(crate) fn split_tunnel_rows(
     rows: Vec<TunnelRow>,
     name: &str,
 ) -> (Vec<TunnelRow>, Vec<TunnelRow>) {
-    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusNotPresent;
+    use windows_sys::Win32::NetworkManagement::Ndis::{IfOperStatusDown, IfOperStatusNotPresent};
     rows.into_iter()
         .filter(|row| row.alias.eq_ignore_ascii_case(name))
-        .partition(|row| row.oper_status != IfOperStatusNotPresent)
+        .partition(|row| {
+            let removed = row.oper_status == IfOperStatusNotPresent
+                || (row.oper_status == IfOperStatusDown && !row.ip_bound);
+            !removed
+        })
 }
 
-/// Whether an interface with this alias is present (any status but NotPresent). An enumeration
+/// Whether an interface with this alias is present, as [`split_tunnel_rows`] judges. An enumeration
 /// failure is an error, never absence.
 pub fn tunnel_present(name: &str) -> Result<bool> {
     Ok(!tunnel_rows(name)?.0.is_empty())
+}
+
+/// Only "not found" for both families proves that no IP interface is left.
+fn ip_bound(luid: windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpInterfaceEntry, MIB_IPINTERFACE_ROW,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+    [AF_INET, AF_INET6].into_iter().any(|family| {
+        let mut row = MIB_IPINTERFACE_ROW {
+            Family: family,
+            InterfaceLuid: luid,
+            ..Default::default()
+        };
+        // SAFETY: `row` is a valid in/out buffer naming the family and the interface.
+        let status = unsafe { GetIpInterfaceEntry(&mut row) };
+        status != ERROR_NOT_FOUND
+    })
 }
 
 /// Every interface named `name`, as [`split_tunnel_rows`] divides them. An enumeration failure,
@@ -502,6 +529,7 @@ pub fn tunnel_rows(name: &str) -> Result<(Vec<TunnelRow>, Vec<TunnelRow>)> {
                 g.data4[7]
             ),
             oper_status: row.OperStatus,
+            ip_bound: ip_bound(row.InterfaceLuid),
             admin_status: row.AdminStatus,
             media_connect_state: row.MediaConnectState,
             if_type: row.Type,
