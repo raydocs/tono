@@ -34,6 +34,7 @@ on:
       - apps/windows/crates/**
       - apps/windows/service/**
       - apps/windows/app/**
+      - tooling/scripts/prepare-windows-sing-box.sh
       - tooling/scripts/sing-box/three-tier-template.json
       - tooling/scripts/sing-box/ai-home-template.json
       - tooling/scripts/sing-box/fixtures/alpha9-clash-rules.json
@@ -74,7 +75,7 @@ jobs:
           node <<'NODE'
           const fs = require('fs')
           const yaml = fs.readFileSync('.github/workflows/windows-ci.yml', 'utf8')
-          const jobs = ['core', 'core-coverage', 'app', 'app-rust', 'service']
+          const jobs = ['core', 'core-coverage', 'app', 'app-rust', 'service', 'sing-box-input']
           const need = 'needs: release-' + 'duplicate'
           const needs = yaml.split('\n').filter((line) => line.trim() === need)
           if (needs.length !== jobs.length) throw new Error('expected ' + jobs.length + ' needs, got ' + needs.length)
@@ -543,3 +544,56 @@ jobs:
             throw 'Expected real WFP test is missing; zero executed tests is not qualification'
           }
           cargo test --locked --features standalone,client --lib $test -- --exact --nocapture
+
+  # The exact bytes the installer ships, for the job below.
+  sing-box-input:
+    needs: release-duplicate
+    if: needs.release-duplicate.result == 'success' && needs.release-duplicate.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and verify the pinned windows-amd64-v2 core
+        run: sh tooling/scripts/prepare-windows-sing-box.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sing-box-windows-ci-${{ github.sha }}
+          path: apps/windows/app/src-tauri/sidecar/sing-box-x86_64-pc-windows-msvc.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  # Connect, crash recovery and disconnect with the real core and a real TUN. A job of its own:
+  # it changes the runner's routes, so it must not share a machine with the other suites.
+  real-core:
+    needs: sing-box-input
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-service
+          cache-workspace-crates: "true"
+          workspaces: apps/windows/service
+          save-if: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: sing-box-windows-ci-${{ github.sha }}
+          path: ${{ runner.temp }}/real-core
+      - name: Connect, recover and disconnect with the pinned core
+        working-directory: apps/windows/service
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $core = Join-Path $env:RUNNER_TEMP 'real-core/sing-box.exe'
+          Move-Item (Join-Path $env:RUNNER_TEMP 'real-core/sing-box-x86_64-pc-windows-msvc.exe') $core
+          $env:TONO_REAL_SING_BOX = $core
+          $test = 'core::weak_host::real_core_tests::connect_recover_and_disconnect_leave_the_adapter_as_it_was'
+          $listed = cargo test --locked --features standalone,client --lib $test -- --list
+          if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate the real core test' }
+          if (-not ($listed -match "^$([regex]::Escape($test)): test$")) { throw 'The real core test is missing' }
+          cargo test --locked --features standalone,client --lib $test -- --exact --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'The real core test failed' }
