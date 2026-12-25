@@ -32,7 +32,7 @@ pub const HEALTH_FAILURE_THRESHOLD: u32 = 2;
 /// fails each probe at once, so [`HEALTH_FAILURE_THRESHOLD`] alone is reached in one monitor
 /// interval. The teardown stops the core, which cuts every open connection, DIRECT ones
 /// included. The barrier keeps blocking tunnel traffic meanwhile, which is why this is bounded.
-pub const EXIT_OUTAGE_HOLD: Duration = Duration::ZERO;
+pub const EXIT_OUTAGE_HOLD: Duration = Duration::from_secs(30);
 
 /// The independent health legs of the connected-lifetime monitor (F2).
 ///
