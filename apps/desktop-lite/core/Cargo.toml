@@ -1,0 +1,20 @@
+[package]
+name = "tono-lite-core"
+description = "Tono light prototype: profile, plan and session, shared by Windows and macOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.4"
+netdev = { version = "0.40", default-features = false, features = ["gateway"] }
+segue-app-core.workspace = true
+segue-client.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+tokio = { version = "1", features = ["rt", "time"] }
+tono-core.workspace = true
+tono-segue-core.workspace = true

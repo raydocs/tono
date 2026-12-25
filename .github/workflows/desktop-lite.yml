@@ -70,3 +70,134 @@ jobs:
           name: released-macos
           path: '*.png'
           retention-days: 7
+
+  segue-windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and measure Segue's Windows app at the pinned commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pip install --quiet psutil pillow
+          $rev = [regex]::Match((Get-Content -Raw apps/desktop-lite/Cargo.toml), 'rev = "([0-9a-f]{40})"').Groups[1].Value
+          git init -q $env:RUNNER_TEMP/segue
+          git -C $env:RUNNER_TEMP/segue fetch -q --depth=1 https://github.com/raydocs/segue-app $rev
+          git -C $env:RUNNER_TEMP/segue checkout -q FETCH_HEAD
+          Push-Location $env:RUNNER_TEMP/segue/apps/windows/ui
+          cargo build --release --locked
+          Pop-Location
+          $exe = "$env:RUNNER_TEMP/segue/apps/windows/ui/target/release/Segue.exe"
+          'SIZE Segue.exe {0:N1} MB' -f ((Get-Item $exe).Length / 1MB)
+          python apps/desktop-lite/bench/measure.py segue-windows $exe
+
+  segue-macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and measure Segue's Mac app at the pinned commit
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet psutil pillow pyobjc-framework-Quartz
+          rev=$(grep -oE 'rev = "[0-9a-f]{40}"' apps/desktop-lite/Cargo.toml | head -1 | cut -d'"' -f2)
+          git init -q "$RUNNER_TEMP/segue"
+          git -C "$RUNNER_TEMP/segue" fetch -q --depth=1 https://github.com/raydocs/segue-app "$rev"
+          git -C "$RUNNER_TEMP/segue" checkout -q FETCH_HEAD
+          "$RUNNER_TEMP/segue/apps/macos/scripts/package-macos.sh" --out "$RUNNER_TEMP/out" --allow-missing-kernel
+          app="$RUNNER_TEMP/out/Segue.app"
+          echo "SIZE Segue.app without its kernel $(du -sm "$app" | cut -f1) MB"
+          "$RUNNER_TEMP/venv/bin/python" apps/desktop-lite/bench/measure.py segue-macos "$app/Contents/MacOS/Segue"
+
+  # One source tree, built, driven and measured on both systems.
+  lite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # v1.15.0-beta.6
+      SING_BOX_COMMIT: ad93cbc1c4088f025dcc57842f66e76cb8c29085
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: "1.27.1"
+          cache: false
+      - name: Check and build
+        working-directory: apps/desktop-lite
+        run: |
+          set -euo pipefail
+          cargo fmt -p tono-lite -p tono-lite-core -p tono-lite-helper -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo build --release --workspace --locked
+      - name: Build sing-box
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/sing-box"
+          cd "$RUNNER_TEMP/sing-box"
+          git fetch -q --depth=1 https://github.com/SagerNet/sing-box "$SING_BOX_COMMIT"
+          git checkout -q FETCH_HEAD
+          CGO_ENABLED=0 go build -trimpath -tags with_gvisor,with_quic,with_utls,with_clash_api \
+            -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.15.0-beta.6 -w -s -buildid=" \
+            -o "$RUNNER_TEMP/out/" ./cmd/sing-box
+      - name: Collect
+        run: |
+          set -euo pipefail
+          mkdir -p lite && cd lite
+          for name in TonoLite tono-lite-helper; do
+            cp ../apps/desktop-lite/target/release/$name* .
+          done
+          rm -f ./*.d ./*.pdb
+          cp "$RUNNER_TEMP"/out/sing-box* .
+          ls -l
+          tar -cJf ../lite.tar.xz .
+          echo "SIZE compressed $(du -m ../lite.tar.xz | cut -f1) MB, installed $(du -sm . | cut -f1) MB"
+      # The helper starts only a core signed by its own publisher and answers
+      # only an app signed by it. A certificate made for this run stands in.
+      - name: Sign for this machine
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Tono Lite CI' -CertStoreLocation Cert:\CurrentUser\My
+          $public = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cert.RawData)
+          foreach ($name in 'Root', 'TrustedPublisher') {
+            $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($name, 'LocalMachine')
+            $store.Open('ReadWrite'); $store.Add($public); $store.Close()
+          }
+          foreach ($exe in Get-ChildItem lite/*.exe) {
+            $signed = Set-AuthenticodeSignature $exe -Certificate $cert -HashAlgorithm SHA256
+            if ($signed.Status -ne 'Valid') { throw "$exe : $($signed.StatusMessage)" }
+          }
+      - name: Measure the app
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            python=python exe=.exe
+            python -m pip install --quiet psutil pillow
+          else
+            python3 -m venv "$RUNNER_TEMP/venv"
+            python="$RUNNER_TEMP/venv/bin/python" exe=
+            "$python" -m pip install --quiet psutil pillow pyobjc-framework-Quartz
+          fi
+          echo "PYTHON=$python" >> "$GITHUB_ENV"
+          "$python" apps/desktop-lite/bench/measure.py "lite-$RUNNER_OS" lite/TonoLite$exe
+      - name: Connect, lose the route, reconnect and disconnect
+        if: always() && env.PYTHON != ''
+        run: '"$PYTHON" -u apps/desktop-lite/bench/session.py lite'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: lite-${{ matrix.os }}
+          path: '*.png'
+          retention-days: 7
