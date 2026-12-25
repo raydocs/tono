@@ -11,6 +11,7 @@ Every key and password is made here for this run. Changes the firewall and
 DNS, needs administrator or root: only for a hosted CI runner.
 """
 
+import base64
 import hashlib
 import http.server
 import json
@@ -259,8 +260,9 @@ def prepare():
         "client-fingerprint": "chrome", "flow": "xtls-rprx-vision",
         "reality-opts": {"public-key": keys["PublicKey"], "short-id": "a1b2"},
     } for name, port in ROUTES.items()]})
+    digest = base64.urlsafe_b64encode(hashlib.sha256(nodes.encode()).digest()).decode().rstrip("=")
     Accounts.catalog = {
-        "revision": 1, "yaml": nodes, "sha256": hashlib.sha256(nodes.encode()).hexdigest(),
+        "revision": 1, "yaml": nodes, "sha256": digest,
         "routing": {"homeSocks5": {"host": HOME, "port": 10001,
                                    "username": "fixture-user", "password": "fixture-password"}},
     }
@@ -290,6 +292,15 @@ def memory():
             print("SESSION memory", name, private if isinstance(private, str) else f"{private:.1f} MB")
 
 
+def window():
+    """The signed-in, connected window, for the log."""
+    measure = os.path.join(os.path.dirname(os.path.abspath(__file__)), "measure.py")
+    print(run(sys.executable, measure, "lite-connected", APP, "--runs", "1", "--idle", "3", check=False))
+    if os.path.exists("lite-connected-window.png"):
+        with open("lite-connected-window.png", "rb") as file:
+            print("CONNECTED", base64.b64encode(file.read()).decode())
+
+
 def lost(what, seconds):
     took = until(lambda: phase() not in ("connected", "off"), 60)
     expect(f"{what}: the app notices", took is not None and took < seconds, f"{took and round(took, 1)} s")
@@ -307,8 +318,11 @@ def session():
     expect("no connection without an account", app("connect").get("error") == "请先登录")
     refused = app("sign-in", EMAIL, "000000").get("error")
     expect("a wrong code is refused", refused == "验证码不对或已过期", refused)
-    account = app("sign-in", EMAIL, CODE).get("account", {})
-    expect("signing in brings the routes", account.get("routes") == list(ROUTES), account)
+    answer = app("sign-in", EMAIL, CODE)
+    routes = answer.get("account", {}).get("routes")
+    expect("signing in brings the routes", routes == list(ROUTES), answer.get("error", routes))
+    if routes != list(ROUTES):
+        return
 
     started = time.monotonic()
     first = app("connect")
@@ -319,6 +333,7 @@ def session():
     ordinary = fetch("example.com")
     expect("an ordinary site stays direct", ordinary and "Example Domain" in ordinary)
     memory()
+    window()
 
     print("SESSION -- another route while connected")
     started = time.monotonic()
