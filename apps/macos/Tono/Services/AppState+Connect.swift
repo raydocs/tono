@@ -1895,10 +1895,18 @@ extension AppState {
 
     /// Consecutive health failures before a dead TUN data plane earns one
     /// in-place PF re-arm, and before the ladder ends in the same restart the
-    /// unreachable-core code performs. Health probes run every third ten-second
-    /// cycle, so these are roughly ninety seconds and three minutes.
+    /// unreachable-core code performs. After a first failure the monitor probes
+    /// every two seconds and a failed probe takes up to about six, so these are
+    /// at most about 25 and 50 seconds.
     private static let tunRouteRearmAfterFailures = 3
     private static let tunRouteEscalateAfterFailures = 6
+
+    /// How long the exit must stay unreachable before the monitor tears the
+    /// session down (decision 143). The teardown stops the core, which cuts
+    /// every open connection, DIRECT ones included, so a shorter blip must not
+    /// cost that. PF keeps blocking the protected scope meanwhile, which is why
+    /// the wait is bounded.
+    static let exitUnreachableHoldSeconds: TimeInterval = 0
 
     /// Consecutive ticks the owned TUN must stay absent before the monitor
     /// fails closed on it. Runtime replacements (node switch, config reload,
@@ -1917,7 +1925,13 @@ extension AppState {
     /// `runCoreMonitorTick(state:)` directly.
     struct CoreMonitorState {
         var healthCycle = 0
-        var consecutiveHealthFailures = 0
+        var consecutiveHealthFailures = 0 {
+            didSet { if consecutiveHealthFailures == 0 { exitUnreachableSince = nil } }
+        }
+        /// Uptime of the first `CORE_EXIT_UNREACHABLE` in the current streak.
+        /// Any other verdict ends the streak: it saw the exit answer, or the
+        /// Mac itself was offline.
+        var exitUnreachableSince: TimeInterval?
         var consecutiveHealthyProtectionAudits = 0
         var tunRouteRearmAttempts = 0
         /// Re-arms taken since this monitor started (one connect attempt).
@@ -1974,6 +1988,8 @@ extension AppState {
     /// `return` a `.stopMonitoring`.
     func runCoreMonitorTick(
         state: inout CoreMonitorState,
+        // Does not advance while the Mac sleeps, so a sleep is not an outage.
+        uptime: @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         domesticProbe: @escaping @MainActor () async -> Bool = {
             let result = await ProtectedConnectivityVerifier.probe(
                 origin: ProtectedProbeOrigin(
@@ -2411,6 +2427,11 @@ extension AppState {
                 core: failure.code == .coreExitUnreachable
             )
             state.consecutiveHealthFailures += 1
+            if failure.code == .coreExitUnreachable {
+                state.exitUnreachableSince = state.exitUnreachableSince ?? uptime()
+            } else {
+                state.exitUnreachableSince = nil
+            }
             self.isProxyDegraded = true
             ConnectionTelemetryBuffer.shared.record(
                 "probeResult",
@@ -2532,6 +2553,12 @@ extension AppState {
                     return .continueMonitoring
                 }
             } else if failure.code != .coreExitUnreachable {
+                self.errorMessage = String(localized: "Recovering protected connection…")
+                return .continueMonitoring
+            } else if let since = state.exitUnreachableSince,
+                      uptime() - since < Self.exitUnreachableHoldSeconds {
+                // The core keeps dialling the same exit, so the session
+                // resumes by itself if the exit answers again in time.
                 self.errorMessage = String(localized: "Recovering protected connection…")
                 return .continueMonitoring
             }
