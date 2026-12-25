@@ -160,7 +160,7 @@ def prepare():
     node = {
         "log": {"level": "info"},
         "inbounds": [
-            {"type": "vless", "tag": "node", "listen": NODE, "listen_port": 443,
+            {"type": "vless", "tag": "node", "listen": NODE, "listen_port": 8443,
              "users": [{"uuid": UUID, "flow": "xtls-rprx-vision"}],
              "tls": {"enabled": True, "server_name": "node.example", "reality": {
                  "enabled": True, "private_key": keys["PrivateKey"], "short_id": ["a1b2"],
@@ -183,7 +183,7 @@ def prepare():
     }
     profile = {
         "nodes": [{
-            "name": "Fixture", "type": "vless", "server": NODE, "port": 443, "uuid": UUID,
+            "name": "Fixture", "type": "vless", "server": NODE, "port": 8443, "uuid": UUID,
             "tls": True, "network": "tcp", "servername": "node.example",
             "client-fingerprint": "chrome", "flow": "xtls-rprx-vision",
             "reality-opts": {"public-key": keys["PublicKey"], "short-id": "a1b2"}}],
@@ -287,6 +287,8 @@ ENV = {**os.environ, "TONO_LITE_PROFILE": os.path.join(WORK, "profile.json")}
 prepare()
 node = start_node()
 time.sleep(2)
+if node.poll() is not None:
+    raise SystemExit(open(os.path.join(WORK, "node.log")).read())
 try:
     session()
 finally:

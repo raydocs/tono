@@ -2265,7 +2265,7 @@ dependencies = [
 [[package]]
 name = "segue-app-core"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-app?rev=a7e3e202c98b239e5d6d6830b870f51376ec71ac#a7e3e202c98b239e5d6d6830b870f51376ec71ac"
+source = "git+https://github.com/raydocs/segue-app?rev=b23afd087f47307905c9484b0e8d88f4cf59887a#b23afd087f47307905c9484b0e8d88f4cf59887a"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -2284,7 +2284,7 @@ dependencies = [
 [[package]]
 name = "segue-client"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-app?rev=a7e3e202c98b239e5d6d6830b870f51376ec71ac#a7e3e202c98b239e5d6d6830b870f51376ec71ac"
+source = "git+https://github.com/raydocs/segue-app?rev=b23afd087f47307905c9484b0e8d88f4cf59887a#b23afd087f47307905c9484b0e8d88f4cf59887a"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2298,7 +2298,7 @@ dependencies = [
 [[package]]
 name = "segue-helper"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-app?rev=a7e3e202c98b239e5d6d6830b870f51376ec71ac#a7e3e202c98b239e5d6d6830b870f51376ec71ac"
+source = "git+https://github.com/raydocs/segue-app?rev=b23afd087f47307905c9484b0e8d88f4cf59887a#b23afd087f47307905c9484b0e8d88f4cf59887a"
 dependencies = [
  "serde",
  "serde_json",
@@ -2308,7 +2308,7 @@ dependencies = [
 [[package]]
 name = "segue-service"
 version = "0.1.0"
-source = "git+https://github.com/raydocs/segue-app?rev=a7e3e202c98b239e5d6d6830b870f51376ec71ac#a7e3e202c98b239e5d6d6830b870f51376ec71ac"
+source = "git+https://github.com/raydocs/segue-app?rev=b23afd087f47307905c9484b0e8d88f4cf59887a#b23afd087f47307905c9484b0e8d88f4cf59887a"
 dependencies = [
  "base64 0.22.1",
  "libc",

@@ -143,6 +143,8 @@ def main():
     cpu = (sum(sum(p.cpu_times()[:2]) for p in tree(root)) - before) / 10 * 100
     resident = sum(p.memory_info().rss for p in tree(root)) / 2**20
     ImageGrab.grab().save(f"{label}.png")
+    for x, y, width, height in windows_of({p.pid for p in processes})[:1]:
+        ImageGrab.grab(bbox=(x, y, x + width, y + height)).save(f"{label}-window.png")
     stop(root)
     median = lambda values: statistics.median(v for v in values if v) if any(values) else None
     result = {

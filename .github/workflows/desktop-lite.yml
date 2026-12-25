@@ -192,6 +192,8 @@ jobs:
           fi
           echo "PYTHON=$python" >> "$GITHUB_ENV"
           "$python" apps/desktop-lite/bench/measure.py "lite-$RUNNER_OS" lite/TonoLite$exe
+          # The window in the log too, for a reviewer who cannot open artifacts.
+          echo "WINDOW $(base64 < "lite-$RUNNER_OS-window.png" | tr -d '\r\n')"
       - name: Connect, lose the route, reconnect and disconnect
         if: always() && env.PYTHON != ''
         run: '"$PYTHON" -u apps/desktop-lite/bench/session.py lite'
