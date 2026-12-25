@@ -1,0 +1,6 @@
+## 2026-12-25 · macOS waits 30 s before tearing down a session whose exit is unreachable
+
+- Status: provisional
+- Chosen: on `CORE_EXIT_UNREACHABLE` the macOS health monitor keeps the core, TUN and PF as they are until the exit has been unreachable for 30 s of uptime, then runs the existing teardown and reconnect. Before this, the second failed probe tore the session down, about 10–16 s after the first sign of trouble, and cut every open connection, DIRECT ones included. A probe that succeeds, or that fails for any other reason, ends the count. Other failure codes keep their current ladders. Rejected: holding with no limit, which would keep the protected scope blocked for as long as the exit is dead and contradict decision 030; and switching city by itself, which the monitor must not do.
+- Why stricter: PF stays armed for the whole wait, so nothing in the protected scope leaves outside the tunnel. The cost is availability: when the exit really is dead, that scope stays blocked for about 30–38 s instead of about 10–16 s before the teardown releases it.
+- Applied in: `apps/macos/Tono/Services/AppState+Connect.swift` (`exitUnreachableHoldSeconds`, `CoreMonitorState.exitUnreachableSince`, `runCoreMonitorTick`).
