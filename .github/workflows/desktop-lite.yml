@@ -180,7 +180,8 @@ jobs:
             -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.15.0-beta.6-tono-b6.1 -w -s -buildid=" \
             -o "$RUNNER_TEMP/out/" ./cmd/sing-box
           cd "$RUNNER_TEMP/out"
-          echo "${{ runner.os == 'Windows' && env.SING_BOX_WINDOWS || env.SING_BOX_MACOS }} *$(ls)" | shasum -a 256 -c -
+          openssl dgst -sha256 -r sing-box* | tee sum
+          grep -q "^${{ runner.os == 'Windows' && env.SING_BOX_WINDOWS || env.SING_BOX_MACOS }} " sum
       - name: Collect
         run: |
           set -euo pipefail
@@ -276,7 +277,7 @@ jobs:
           mkdir -p feed/downloads
           cp build2-out/* feed/downloads/
           name=$(ls feed/downloads)
-          sum=$(shasum -a 256 "feed/downloads/$name" | cut -c1-64)
+          sum=$(openssl dgst -sha256 -r "feed/downloads/$name" | cut -c1-64)
           system=$([ "$RUNNER_OS" = Windows ] && echo windows || echo macos)
           cd apps/desktop-lite
           cargo run -q -p tono-lite-release --example sign --locked -- \
