@@ -122,10 +122,16 @@ mod tests {
             "../../../../docs/reports/sing-box-evaluation/migration-m0/reference.json"
         ))
         .unwrap();
+        let hy2 = json!({"name": "Fixture Beta · hy2", "type": "hysteria2",
+            "server": "8.8.8.8", "port": 8443, "sni": "node.example",
+            "password": "11111111-1111-4111-8111-111111111111",
+            "fingerprint": "ab".repeat(32),
+            "certificate-public-key-sha256": format!("{}=", "A".repeat(43))});
         let nodes: Vec<_> = reference["input"]["nodes"]
             .as_array()
             .unwrap()
             .iter()
+            .chain([&hy2])
             .map(|n| admit_node(&serde_yaml_ng::to_value(n).unwrap()).unwrap())
             .collect();
         let routing = CatalogRouting {
@@ -204,5 +210,33 @@ mod tests {
         for gone in ["/etc/hosts", "/tmp/ui", "ssm-api"] {
             assert!(!written.contains(gone), "{gone}");
         }
+    }
+
+    /// Both routes of a node: the app may name either one as the exit.
+    #[test]
+    fn a_hysteria_route_is_admitted_and_never_unchecked() {
+        let mut document = compiled();
+        let hy2 = |d: &Value| {
+            d["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|o| o["type"] == "hysteria2")
+        };
+        let at = hy2(&document).expect("the reference has a Hysteria 2 node");
+        let tag = document["outbounds"][at]["tag"].clone();
+        let exit = document["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|o| o["tag"] == "Tono-Exit")
+            .unwrap();
+        document["outbounds"][exit]["default"] = tag;
+        let admitted = admit(&document.to_string()).unwrap();
+        let written: Value = serde_json::from_str(&admitted.document).unwrap();
+        let tls = &written["outbounds"][at]["tls"];
+        assert!(tls["certificate_public_key_sha256"].is_array());
+        document["outbounds"][at]["tls"]["insecure"] = json!(true);
+        assert!(admit(&document.to_string()).is_err());
     }
 }

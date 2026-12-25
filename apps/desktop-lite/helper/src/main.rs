@@ -16,6 +16,8 @@ mod document;
 #[cfg_attr(not(any(windows, target_os = "macos")), path = "unsupported.rs")]
 mod platform;
 mod setup;
+#[cfg(any(windows, target_os = "macos"))]
+mod update;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -117,7 +119,11 @@ fn run(args: Args) -> std::io::Result<()> {
     let feed = Arc::new(StatusFeed::default());
     let handler = {
         let (service, feed) = (Arc::clone(&service), Arc::clone(&feed));
-        move |line: &[u8]| match decode_request(line) {
+        let paths = args.paths.clone();
+        move |caller: platform::Caller<'_>, line: &[u8]| match decode_request(line) {
+            // Without the service lock: it reads a large file, and what it
+            // starts will stop this service.
+            Ok(Request::UpdateRun(run)) => platform::update(&paths, caller, &run),
             // Held without the service lock; the loop below publishes.
             Ok(Request::StatusWait(wait)) => feed
                 .wait(&wait.since, wait.timeout_ms)

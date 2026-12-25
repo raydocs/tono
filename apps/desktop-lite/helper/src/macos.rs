@@ -3,18 +3,21 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use segue_helper::RefusalCode;
 use segue_service::mac::{self, MacMachine, ProcessLauncher};
 use segue_service::paths::Paths;
 use segue_service::pf::KERNEL_PORT;
-use segue_service::protocol::status_reply;
+use segue_service::protocol::{UpdateRun, error_reply, status_reply, update_started_reply};
 use segue_service::release::ServiceControl;
 use segue_service::service::{Service, TICK_MS};
+use segue_service::setup_run::SetupHost;
 use segue_service::status_feed::StatusFeed;
 
 use crate::Args;
@@ -76,6 +79,7 @@ pub fn register(args: &Args) -> io::Result<()> {
     <key>ProgramArguments</key><array><string>{}</string><string>service</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
+    <key>AbandonProcessGroup</key><true/>
     <key>ProcessType</key><string>Interactive</string>
     <key>StandardErrorPath</key><string>{}</string>
 </dict>
@@ -136,6 +140,115 @@ pub fn unregister() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The socket's mode already names the caller.
+pub type Caller<'a> = ();
+
+static SETUP: Mutex<Option<Child>> = Mutex::new(None);
+
+struct Installer<'a> {
+    child: &'a mut Option<Child>,
+    log: std::path::PathBuf,
+}
+
+/// Who signed `program`: its team, or nobody for a test build.
+fn team(program: &Path) -> Option<String> {
+    let shown = Command::new("/usr/bin/codesign")
+        .args(["-dv", "--"])
+        .arg(program)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&shown.stderr).into_owned();
+    let team = text
+        .lines()
+        .find_map(|line| line.strip_prefix("TeamIdentifier="))?;
+    Some(if team == "not set" { "" } else { team }.to_owned())
+}
+
+/// What a package must be signed as. A test build has no team, and then the
+/// signed release alone vouches for the package.
+fn publisher_of(team: &str) -> String {
+    format!("team {team}")
+}
+
+impl SetupHost for Installer<'_> {
+    fn publisher(&self, package: &Path) -> Option<String> {
+        let own = team(&std::env::current_exe().ok()?)?;
+        if own.is_empty() {
+            return Some(publisher_of(""));
+        }
+        let shown = Command::new("/usr/sbin/pkgutil")
+            .arg("--check-signature")
+            .arg(package)
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&shown.stdout);
+        // The first certificate is the package's own.
+        let first = text.lines().find(|line| line.trim().starts_with("1. "))?;
+        (shown.status.success()
+            && first.contains("Developer ID Installer:")
+            && first.trim_end().ends_with(&format!("({own})")))
+        .then(|| publisher_of(&own))
+    }
+
+    fn start(&mut self, package: &Path, _: &Path) -> io::Result<u64> {
+        let log = fs::File::create(&self.log)?;
+        let child = Command::new("/usr/sbin/installer")
+            .arg("-pkg")
+            .arg(package)
+            .args(["-target", "/", "-verboseR"])
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            // It ends this service, and must not end with it.
+            .process_group(0)
+            .spawn()?;
+        let id = child.id();
+        *self.child = Some(child);
+        Ok(id.into())
+    }
+
+    fn busy(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+}
+
+/// A plain file, whatever the caller named. Its bytes are only copied to the
+/// setup folder and compared with the signed release.
+fn plain_file(path: &str) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    match file.metadata()?.is_file() {
+        true => Ok(file),
+        false => Err(io::Error::other("not a file")),
+    }
+}
+
+pub fn update(paths: &Paths, (): Caller<'_>, run: &UpdateRun) -> Vec<u8> {
+    let publisher = std::env::current_exe()
+        .ok()
+        .and_then(|exe| team(&exe))
+        .map(|team| publisher_of(&team));
+    let source = run.setup_path.as_deref().map(plain_file);
+    let Some(Ok(mut source)) = source else {
+        return error_reply(RefusalCode::SetupRejected, "the setup is not a file");
+    };
+    let mut child = crate::lock(&SETUP);
+    let mut installer = Installer {
+        child: &mut child,
+        log: paths.logs_dir().join("setup.log"),
+    };
+    let runner = crate::update::runner(paths, publisher, ("TonoLite-", ".pkg"));
+    match runner.run(&mut installer, &run.release, &mut source) {
+        Ok(started) => update_started_reply(&started),
+        Err(refused) => error_reply(refused.code, refused.message),
+    }
 }
 
 pub struct Services {
@@ -219,12 +332,16 @@ pub fn tunnel() -> Option<u64> {
 
 pub fn listen(
     args: &Args,
-    handle: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    handle: impl Fn(Caller<'_>, &[u8]) -> Vec<u8> + Send + Sync + 'static,
 ) -> io::Result<()> {
     let owner = args
         .owner
         .trim()
         .parse()
         .map_err(|_| io::Error::other("the owner is not a uid"))?;
-    mac::listen(Path::new(SOCKET), owner, Arc::new(handle))
+    mac::listen(
+        Path::new(SOCKET),
+        owner,
+        Arc::new(move |line: &[u8]| handle((), line)),
+    )
 }

@@ -2,19 +2,22 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use segue_service::paths::Paths;
+use segue_service::protocol::UpdateRun;
 use segue_service::release::ServiceControl;
 use segue_service::service::Service;
 use segue_service::spec::{SEGUE_SERVICE, ServiceSpec};
 use segue_service::status_feed::StatusFeed;
 use segue_service::win::{
-    host,
+    Handle, host,
     job::{self, JobLauncher},
     machine::{WinMachine, interface_luid},
     scm,
+    setup::{self, Setups},
+    trust,
 };
 
 use crate::Args;
@@ -103,6 +106,27 @@ pub fn unregister() -> io::Result<()> {
     scm::uninstall(&SERVICE)
 }
 
+/// The app's process, whose handle to the installer this takes over.
+pub type Caller<'a> = Option<&'a Handle>;
+
+static SETUPS: LazyLock<Setups> = LazyLock::new(Setups::default);
+
+pub fn update(paths: &Paths, caller: Caller<'_>, run: &UpdateRun) -> Vec<u8> {
+    let publisher = std::env::current_exe()
+        .ok()
+        .and_then(|exe| trust::publisher(&exe));
+    // The installer runs as the system, so it must be told whose this is.
+    let owner = std::fs::read_to_string(paths.allowed_sid()).unwrap_or_default();
+    let owner: String = owner
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    let args = format!("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /OWNER={owner}");
+    let runner = crate::update::runner(paths, publisher, ("TonoLite-", ".exe"));
+    setup::serve_product(&runner, &args, &SETUPS, caller, run)
+}
+
 pub struct Services;
 
 impl Services {
@@ -168,7 +192,7 @@ fn app_image(paths: &Paths) -> Option<PathBuf> {
 
 pub fn listen(
     args: &Args,
-    handle: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    handle: impl Fn(Caller<'_>, &[u8]) -> Vec<u8> + Send + Sync + 'static,
 ) -> io::Result<()> {
     let failures = Arc::new(args.paths.failures("tono-lite-helper"));
     host::listen(
@@ -177,7 +201,7 @@ pub fn listen(
         app_image,
         failures,
         false,
-        Arc::new(move |_, _, line: &[u8]| handle(line)),
+        Arc::new(move |_, caller: Option<&Handle>, line: &[u8]| handle(caller, line)),
     );
     Ok(())
 }

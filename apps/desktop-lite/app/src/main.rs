@@ -21,6 +21,9 @@ fn main() -> std::process::ExitCode {
             title: "Tono Lite".to_owned(),
             app_id: "com.raydocs.tono.lite".to_owned(),
             size: tono_lite::SIZE,
+            // Opening it again shows the window of the one that runs.
+            single_instance: true,
+            login_item: true,
             // A menu bar app: no Dock icon.
             #[cfg(target_os = "macos")]
             activation_policy: host::ActivationPolicy::Accessory,

@@ -18,12 +18,14 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import zipfile
 
 import psutil
 
@@ -38,6 +40,9 @@ NODE = "9.9.9.9"
 HOME = "8.8.4.4"
 EMAIL, CODE = "user@tono.example", "123456"
 ROUTES = {"Fixture": 8443, "Fixture B": 8444}
+# The first node's other route.
+HY2, HY2_PORT = "Fixture · hy2", 8445
+NAMES = ["Fixture", HY2, "Fixture B"]
 AI_NAME = "claude.ai"
 AI_ADDRESS = "160.79.104.10"
 UUID = "11111111-1111-4111-8111-111111111111"
@@ -78,8 +83,11 @@ class Accounts(http.server.BaseHTTPRequestHandler):
     catalog = None
     token = None
     issued = 0
+    down = False
 
     def do_POST(self):
+        if Accounts.down:
+            return self.answer(503, {})
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         path = self.path.removeprefix("/api/v1/auth/")
         if path == "email/start":
@@ -96,6 +104,8 @@ class Accounts(http.server.BaseHTTPRequestHandler):
         self.answer(401, {"error": {"code": "UNAUTHORIZED", "message": "no"}})
 
     def do_GET(self):
+        if Accounts.down:
+            return self.answer(503, {})
         if self.path == "/api/v1/exit-catalog" and self.known():
             return self.answer(200, Accounts.catalog)
         self.answer(401, {"error": {"code": "UNAUTHORIZED", "message": "no"}})
@@ -173,11 +183,21 @@ def network_card():
             return line.split()[-1]
 
 
-def start_node():
+def start_node(without=()):
+    """The node, less the listeners of those tags."""
+    with open(os.path.join(WORK, "node.json"), encoding="utf-8") as file:
+        config = json.load(file)
+    config["inbounds"] = [i for i in config["inbounds"] if i["tag"] not in without]
+    path = os.path.join(WORK, "node-now.json")
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(config, file)
     log = open(os.path.join(WORK, "node.log"), "a")
-    return subprocess.Popen(
-        [NODE_CORE, "run", "-c", os.path.join(WORK, "node.json")], stdout=log, stderr=log
-    )
+    return subprocess.Popen([NODE_CORE, "run", "-c", path], stdout=log, stderr=log)
+
+
+def start_app():
+    """The app itself, window and all, as the user leaves it running."""
+    return subprocess.Popen([APP], env=ENV)
 
 
 def start_helper():
@@ -209,6 +229,16 @@ def prepare():
     key, cert = pair[:split], pair[split:]
     if "PRIVATE KEY" not in key:
         raise SystemExit("unexpected key pair order")
+    pem = os.path.join(WORK, "node.pem")
+    with open(pem, "w") as file:
+        file.write(cert)
+    public = run("openssl", "x509", "-in", pem, "-pubkey", "-noout").strip().splitlines()
+    pins = {
+        "fingerprint": hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.strip())).hexdigest(),
+        "certificate-public-key-sha256": base64.b64encode(
+            hashlib.sha256(base64.b64decode("".join(public[1:-1]))).digest()).decode(),
+    }
+    tls = {"enabled": True, "certificate": cert.strip().splitlines(), "key": key.strip().splitlines()}
     page(18080, "node")
     page(18081, "home")
     page(18082, "home b")
@@ -227,12 +257,13 @@ def prepare():
                    "enabled": True, "private_key": keys["PrivateKey"], "short_id": ["a1b2"],
                    "handshake": {"server": "127.0.0.1", "server_port": 14433}}}}
               for tag, port in zip(("node", "node b"), ROUTES.values())),
+            {"type": "hysteria2", "tag": "node hy2", "listen": NODE, "listen_port": HY2_PORT,
+             "users": [{"password": UUID}], "tls": {**tls, "alpn": ["h3"]}},
             *({"type": "socks", "tag": tag, "listen": "127.0.0.1", "listen_port": port,
                "users": [{"username": "fixture-user", "password": "fixture-password"}]}
               for tag, port in (("home", 10001), ("home b", 10002))),
             {"type": "http", "tag": "tls", "listen": "127.0.0.1", "listen_port": 14433,
-             "tls": {"enabled": True, "min_version": "1.3",
-                     "certificate": cert.strip().splitlines(), "key": key.strip().splitlines()}},
+             "tls": {**tls, "min_version": "1.3"}},
         ],
         "dns": {"servers": [{"type": "udp", "tag": "dns", "server": "1.1.1.1", "bind_interface": card}]},
         "outbounds": [{"type": "direct", "tag": "out"},
@@ -245,24 +276,27 @@ def prepare():
              "override_address": "127.0.0.1", "override_port": 18081},
             {"inbound": ["home b"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 18082},
-            {"inbound": ["node"], "ip_cidr": [f"{HOME}/32"], "action": "route", "outbound": "out",
+            {"inbound": ["node", "node hy2"], "ip_cidr": [f"{HOME}/32"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 10001},
             {"inbound": ["node b"], "ip_cidr": [f"{HOME}/32"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 10002},
-            {"inbound": ["node", "node b"], "action": "route", "outbound": "out",
+            {"inbound": ["node", "node hy2", "node b"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 18080},
         ], "final": "out"},
     }
     # JSON is YAML too.
-    nodes = json.dumps({"proxies": [{
+    proxies = [{
         "name": name, "type": "vless", "server": NODE, "port": port, "uuid": UUID,
         "tls": True, "network": "tcp", "servername": "node.example",
         "client-fingerprint": "chrome", "flow": "xtls-rprx-vision",
         "reality-opts": {"public-key": keys["PublicKey"], "short-id": "a1b2"},
-    } for name, port in ROUTES.items()]})
+    } for name, port in ROUTES.items()]
+    proxies.insert(1, {"name": HY2, "type": "hysteria2", "server": NODE, "port": HY2_PORT,
+                       "password": UUID, "sni": "node.example", **pins})
+    nodes = json.dumps({"proxies": proxies}, ensure_ascii=False)
     digest = base64.urlsafe_b64encode(hashlib.sha256(nodes.encode()).digest()).decode().rstrip("=")
     Accounts.catalog = {
-        "revision": 1, "yaml": nodes, "sha256": digest,
+        "revision": 1, "yaml": nodes, "sha256": digest, "hy2AutoSwitch": True,
         "routing": {"homeSocks5": {"host": HOME, "port": 10001,
                                    "username": "fixture-user", "password": "fixture-password"}},
     }
@@ -324,8 +358,8 @@ def session():
     expect("a wrong code is refused", refused == "验证码不对或已过期", refused)
     answer = app("sign-in", EMAIL, CODE)
     routes = answer.get("account", {}).get("routes")
-    expect("signing in brings the routes", routes == list(ROUTES), answer.get("error", routes))
-    if routes != list(ROUTES):
+    expect("signing in brings the routes", routes == NAMES, answer.get("error", routes))
+    if routes != NAMES:
         return
 
     started = time.monotonic()
@@ -338,6 +372,15 @@ def session():
     expect("an ordinary site stays direct", ordinary and "Example Domain" in ordinary)
     memory()
     window()
+
+    print("SESSION -- the same node over Hysteria 2, while connected")
+    started = time.monotonic()
+    chosen = app("choose", HY2)
+    moved = until(lambda: phase() == "connected" and fetch(AI_NAME) == "home", 25)
+    expect("AI goes through the home gateway over Hysteria 2", moved is not None,
+           f"{time.monotonic() - started:.1f} s, {chosen.get('error', '')}")
+    expect("an AI address too", fetch(AI_ADDRESS) == "home")
+    memory()
 
     print("SESSION -- another route while connected")
     started = time.monotonic()
@@ -352,8 +395,12 @@ def session():
 
     print("SESSION -- the node comes back and the user reconnects")
     globals()["node"] = start_node()
+    Accounts.down = True
+    started = time.monotonic()
     app("connect")
-    expect("reconnect", until(lambda: phase() == "connected", 25) is not None)
+    expect("reconnect while the account server is down", until(lambda: phase() == "connected", 25) is not None,
+           f"{time.monotonic() - started:.1f} s")
+    Accounts.down = False
     expect("the chosen route is remembered", fetch(AI_NAME) == "home b")
 
     # The machine still answers, the node says nothing: the worst case.
@@ -384,6 +431,9 @@ def session():
     helper = start_helper()
     expect("a new helper reconnects by itself", until(lambda: phase() == "connected", 30) is not None)
 
+    itself()
+    diagnostics()
+
     last = app("sign-out")
     signed_out = Accounts.token is None and not last.get("account", {}).get("email")
     expect("signing out disconnects and ends the session", last.get("phase") == "off" and signed_out,
@@ -395,6 +445,48 @@ def session():
         files = [f for f in os.listdir("/etc/resolver")] if os.path.isdir("/etc/resolver") else []
         expect("no rule or resolver file is left", not left and not files, f"{len(files)} files")
     kill_image(HELPER)
+
+
+def itself():
+    """What the app does while nobody presses anything."""
+    print("SESSION -- the node goes and comes back, the app is open")
+    app("choose", "Fixture")
+    until(lambda: phase() == "connected" and fetch(AI_NAME) == "home", 25)
+    window = start_app()
+    time.sleep(4)
+    node.kill()
+    until(lambda: phase() == "protected_offline", 40)
+    time.sleep(5)
+    globals()["node"] = start_node()
+    took = until(lambda: phase() == "connected" and fetch(AI_NAME) == "home", 90)
+    expect("it reconnects by itself", took is not None, f"{took and round(took, 1)} s after the node")
+
+    print("SESSION -- the node's TCP route stays away, Hysteria 2 works")
+    node.kill()
+    globals()["node"] = start_node(without=("node",))
+    took = until(lambda: phase() == "connected" and fetch(AI_NAME) == "home", 150)
+    expect("it changes to Hysteria 2 by itself", took is not None, f"{took and round(took, 1)} s")
+    window.kill()
+    window.wait(timeout=20)
+    node.kill()
+    globals()["node"] = start_node()
+    app("connect")
+    expect("reconnect", until(lambda: phase() == "connected", 25) is not None)
+
+
+def diagnostics():
+    saved = app("diagnostics").get("saved")
+    expect("diagnostics are saved", saved and os.path.exists(saved), saved)
+    if not saved:
+        return
+    with zipfile.ZipFile(saved) as file:
+        texts = {name: file.read(name).decode(errors="replace") for name in file.namelist()}
+    os.remove(saved)
+    print("SESSION diagnostics", sorted((name, len(text)) for name, text in texts.items()))
+    expect("with the helper's logs", any(name.startswith("logs/") for name in texts))
+    found = [(name, secret) for name, text in texts.items()
+             for secret in (UUID, EMAIL, "fixture-password") if secret in text]
+    expect("and no credential", not found, found)
 
 
 def logs():

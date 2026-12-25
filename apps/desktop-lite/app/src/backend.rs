@@ -5,10 +5,9 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use tokio::runtime::Runtime;
-use tono_lite_core::{Phase, Session};
+use tono_lite_core::Session;
 
 pub fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -51,29 +50,21 @@ where
     });
 }
 
-/// The helper pushes: one status read stays open and `changes` hears when it
-/// ends. While the helper is away this tries again every two seconds.
+/// Follows the helper and the account; `changes` hears of anything new.
 pub fn watch(changes: tokio::sync::mpsc::UnboundedSender<()>) {
-    runtime().spawn(async move {
-        let mut since = String::new();
-        loop {
-            let (_, digest) = session().wait(&since).await;
-            if changes.send(()).is_err() {
-                return;
-            }
-            let next = digest.unwrap_or_default();
-            if next.is_empty() || next == since {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-            since = next;
-        }
-    });
+    let told = changes.clone();
+    runtime().spawn(async move { session().watch(|| told.send(()).is_ok()).await });
+    let told = changes.clone();
+    runtime().spawn(async move { session().look_for_updates(|| told.send(()).is_ok()).await });
+    runtime().spawn(async move { session().keep_fresh(|| changes.send(()).is_ok()).await });
 }
 
 /// `TonoLite connect|disconnect|status|sign-out|forget FILE`, `choose ROUTE FILE`:
 /// what the window does, for scripts. The answer goes to FILE, because a
 /// windowed Windows program has no standard output. Debug builds also take
 /// `sign-in EMAIL CODE FILE`, for a test server whose code is known.
+/// `diagnostics` answers with the file it saved, `update` looks for a new
+/// version and installs it. `relaunch BUILD APP` is the updater's own.
 pub fn command() -> Option<ExitCode> {
     let args: Vec<String> = std::env::args().collect();
     let [_, words @ .., file] = args.as_slice() else {
@@ -82,17 +73,35 @@ pub fn command() -> Option<ExitCode> {
     if words.is_empty() {
         return None;
     }
+    if let [word, old] = words
+        && word == "relaunch"
+    {
+        let opened = tono_lite_core::relaunch(old.parse().ok()?, file.as_ref());
+        return Some(if opened {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     let words: Vec<String> = words.to_vec();
     let result = runtime().block_on(async move {
         let session = session();
         session.refresh().await;
         let account = session.account();
         match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            ["connect"] => return session.connect().await,
-            ["disconnect"] => return Ok(session.disconnect().await),
+            ["connect"] => return session.connect().await.map(answer),
+            ["disconnect"] => return Ok(answer(session.disconnect().await)),
             ["status"] => {}
             ["sign-out"] => session.sign_out().await?,
             ["forget"] => session.forget().await?,
+            ["diagnostics"] => {
+                let saved = session.export_diagnostics().await?;
+                return Ok(serde_json::json!({ "saved": saved }).to_string());
+            }
+            ["update"] => {
+                session.check_update().await;
+                session.install_update().await?;
+            }
             ["choose", route] => {
                 account.refresh().await?;
                 session.choose(route).await?;
@@ -104,11 +113,10 @@ pub fn command() -> Option<ExitCode> {
             }
             _ => return Err("unknown command".to_owned()),
         }
-        Ok(session.view())
+        Ok(answer(session.view()))
     });
     let (code, answer) = match result {
-        Ok(view) if view.phase == Phase::Failed => (ExitCode::FAILURE, view_json(&view)),
-        Ok(view) => (ExitCode::SUCCESS, view_json(&view)),
+        Ok(answer) => (ExitCode::SUCCESS, answer),
         Err(error) => (
             ExitCode::FAILURE,
             serde_json::json!({ "error": error }).to_string(),
@@ -120,8 +128,10 @@ pub fn command() -> Option<ExitCode> {
     }
 }
 
-fn view_json(view: &impl serde::Serialize) -> String {
+fn answer(view: impl serde::Serialize) -> String {
+    let session = session();
     let mut answer = serde_json::to_value(view).unwrap_or_default();
-    answer["account"] = serde_json::to_value(session().account().view()).unwrap_or_default();
+    answer["account"] = serde_json::to_value(session.account().view()).unwrap_or_default();
+    answer["update"] = serde_json::to_value(session.update()).unwrap_or_default();
     answer.to_string()
 }

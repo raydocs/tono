@@ -17,6 +17,10 @@ segue-service.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 tono-core.workspace = true
+tono-lite-release.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 serde_yaml_ng = "0.10"

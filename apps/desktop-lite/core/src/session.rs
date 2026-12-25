@@ -2,19 +2,23 @@
 
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use segue_app_core::app::App;
+use segue_app_core::app::{App, AppProduct};
+use segue_app_core::diagnostics;
 use segue_app_core::loopback_proxy;
 use segue_app_core::model::View;
 use segue_app_core::pipe::{SERVICE_PIPE, Transport};
 use segue_app_core::protocol::{Envelope, InstallBundle, Kind};
+use segue_app_core::update::UpdateView;
 use segue_client::{Core, Phase};
 use tono_core::config::RuntimePorts;
 use tono_segue_core::{Mode, SingBoxCore, SingBoxInput};
 
 use crate::account::Route;
+use crate::redial::Redial;
 use crate::{Account, RELEASED_TUNNEL, TUNNEL};
 
 /// Where the helper listens.
@@ -24,7 +28,7 @@ pub const SERVICE: &str = if cfg!(windows) {
     "/var/run/tono-lite.sock"
 };
 
-fn transport() -> Transport {
+pub fn transport() -> Transport {
     Transport::Endpoints {
         service: SERVICE.to_owned(),
         // This prototype has no separate release service.
@@ -32,30 +36,56 @@ fn transport() -> Transport {
     }
 }
 
+/// How often an open window's route list is fetched again.
+const REFRESH: Duration = Duration::from_secs(15 * 60);
+/// Before asking again a helper that did not answer.
+const AWAY: Duration = Duration::from_secs(2);
+
+/// How often the release feed is read.
+const LOOK: Duration = Duration::from_secs(6 * 3600);
+
 pub struct Session {
     app: Arc<App>,
     account: Account,
     /// The physical interface of the last connect. While the tunnel is up
     /// the default route is the tunnel's.
     interface: Mutex<Option<String>>,
+    redial: Mutex<Redial>,
+    /// This build has a feed to look at.
+    updates: bool,
+    /// One request that changes the connection at a time.
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl Session {
     /// `None` only when this system cannot set up HTTPS.
     pub fn open(folder: PathBuf) -> Option<Self> {
-        Some(Self::with(Account::open(folder).ok()?))
+        let updater = crate::update::open(&folder);
+        let mut session = Self::with(Account::open(folder).ok()?);
+        session.updates = updater.is_some();
+        session.app.set_updater(updater);
+        Some(session)
     }
 
     fn with(account: Account) -> Self {
         Self {
-            app: Arc::new(App::with_env(
-                transport(),
-                loopback_proxy::from_env(),
-                // Segue's account, which this product does not have.
-                segue_app_core::account::Account::unconfigured(),
-            )),
+            app: Arc::new(
+                App::with_env(
+                    transport(),
+                    loopback_proxy::from_env(),
+                    // Segue's account, which this product does not have.
+                    segue_app_core::account::Account::unconfigured(),
+                )
+                .with_product(AppProduct {
+                    slug: "tono-lite",
+                    version: env!("CARGO_PKG_VERSION"),
+                }),
+            ),
             account,
             interface: Mutex::new(None),
+            redial: Mutex::default(),
+            updates: false,
+            turn: tokio::sync::Mutex::default(),
         }
     }
 
@@ -71,20 +101,170 @@ impl Session {
         self.app.refresh().await
     }
 
-    /// One long status read; see `App::wait_status`.
-    pub async fn wait(&self, since: &str) -> (View, Option<String>) {
-        self.app.wait_status(since).await
+    fn redial(&self) -> MutexGuard<'_, Redial> {
+        self.redial.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Follows the helper for as long as `changed` says it is wanted, and
+    /// dials again when the connection stopped. One status read stays open and
+    /// ends when something changed.
+    pub async fn watch(&self, changed: impl Fn() -> bool) {
+        let mut since = String::new();
+        loop {
+            let due = self.redial().due;
+            let pause = async move {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                (view, digest) = self.app.wait_status(&since) => {
+                    self.observe(&view);
+                    if !changed() {
+                        return;
+                    }
+                    let next = digest.unwrap_or_default();
+                    if next.is_empty() || next == since {
+                        tokio::time::sleep(AWAY).await;
+                    }
+                    since = next;
+                }
+                () = pause => {
+                    self.dial_again().await;
+                    since.clear();
+                }
+            }
+        }
+    }
+
+    /// Fetches the routes again and again, and tells `changed`.
+    pub async fn keep_fresh(&self, changed: impl Fn() -> bool) {
+        loop {
+            tokio::time::sleep(REFRESH).await;
+            if self.account.signed_in() {
+                let _ = self.account.refresh().await;
+            }
+            if !changed() {
+                return;
+            }
+        }
+    }
+
+    /// Looks for a new version now and then, and downloads it ahead.
+    pub async fn look_for_updates(&self, changed: impl Fn() -> bool) {
+        while self.updates() {
+            self.app.check_update().await;
+            if !changed() {
+                return;
+            }
+            tokio::time::sleep(LOOK).await;
+        }
+    }
+
+    pub fn updates(&self) -> bool {
+        self.updates
+    }
+
+    pub fn update(&self) -> Option<UpdateView> {
+        self.app.screen(self.view()).update
+    }
+
+    pub async fn check_update(&self) {
+        self.app.check_update().await;
+    }
+
+    /// Ends this process when it works; the new version opens by itself.
+    pub async fn install_update(&self) -> Result<(), String> {
+        self.app.install_update().await;
+        let error = self.update().and_then(|u| u.error);
+        Err(error.unwrap_or_else(|| "没有可以安装的更新".to_owned()))
+    }
+
+    /// Writes a file for support to the user's Downloads folder, without
+    /// the email, or an address or credential of a node or gateway.
+    pub async fn export_diagnostics(&self) -> Result<PathBuf, String> {
+        let home = diagnostics::current_home();
+        let secrets = self.account.secrets();
+        let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        self.app
+            .export_diagnostics_with(
+                &diagnostics::default_export_dir(home.as_deref()),
+                None,
+                home.as_deref(),
+                diagnostics::unix_now_secs(),
+                &secrets,
+            )
+            .await
+            .ok_or_else(|| "诊断文件没有保存成功".to_owned())
+    }
+
+    fn observe(&self, view: &View) {
+        if self.redial().dialing {
+            return;
+        }
+        if view.phase == Phase::Connected {
+            let done = self.redial().connected();
+            if let Some(attempt) = done {
+                self.account.note(&attempt, true);
+            }
+        } else if view.kernel_stopped && view.switch_on {
+            let failed = self.redial().stopped();
+            if let Some(attempt) = failed.filter(|_| online()) {
+                self.account.note(&attempt, false);
+            }
+            let counting = self.account.counting();
+            self.redial().plan(Instant::now(), counting);
+        } else {
+            // Off, or the helper started the core again by itself.
+            self.redial().due = None;
+        }
+    }
+
+    async fn dial_again(&self) {
+        let turn = {
+            let mut redial = self.redial();
+            redial.due = None;
+            redial.turn
+        };
+        if !self.account.signed_in() {
+            return;
+        }
+        self.account.refresh_after_failure().await;
+        if self.dial(turn).await.is_err() {
+            let mut redial = self.redial();
+            if redial.turn == turn {
+                redial.plan(Instant::now(), false);
+            }
+        }
     }
 
     /// Installs a fresh plan, then arms. A refused plan arms nothing.
     pub async fn connect(&self) -> Result<View, String> {
+        let turn = self.redial().pressed();
+        self.dial(turn).await
+    }
+
+    async fn dial(&self, turn: u64) -> Result<View, String> {
+        self.redial().dialing = true;
+        let answer = self.dial_now(turn).await;
+        let mut redial = self.redial();
+        if redial.turn == turn {
+            redial.dialing = false;
+        }
+        answer
+    }
+
+    async fn dial_now(&self, turn: u64) -> Result<View, String> {
         if netdev::get_interfaces()
             .into_iter()
             .any(|card| card.is_up() && name(card) == RELEASED_TUNNEL)
         {
             return Err("旧版 Tono 还连着，请先在旧版里断开".to_owned());
         }
-        let document = self.plan(self.account.route().await?)?;
+        let route = self.account.route().await?;
+        let attempt = route.attempt.clone();
+        let document = self.plan(route)?;
         let request = Envelope::install_bundle(&InstallBundle {
             schema_version: 1,
             kernel_config_json: document,
@@ -94,6 +274,11 @@ impl Session {
             device_ticket: String::new(),
             ai_lock_extra_text: String::new(),
         });
+        let _one = self.turn.lock().await;
+        if self.redial().turn != turn {
+            // The user pressed something else meanwhile.
+            return Ok(self.view());
+        }
         let reply = transport()
             .transact(SERVICE_PIPE, &request.encode())
             .await
@@ -103,10 +288,22 @@ impl Session {
             let code = reply.error.map(|e| e.code).unwrap_or_default();
             return Err(format!("后台服务拒绝了配置（{code}）"));
         }
-        Ok(self.app.connect().await)
+        let view = self.app.connect().await;
+        self.redial().pending = Some(attempt);
+        Ok(view)
     }
 
     pub async fn disconnect(&self) -> View {
+        let stopped = {
+            let mut redial = self.redial();
+            let stopped = redial.pending.take();
+            redial.pressed();
+            stopped
+        };
+        if let Some(attempt) = stopped {
+            self.account.note_stopped(&attempt);
+        }
+        let _one = self.turn.lock().await;
         self.app.disconnect().await
     }
 
@@ -144,7 +341,7 @@ impl Session {
         let input = SingBoxInput {
             mode: Mode::AiHome { interface },
             nodes: route.nodes,
-            selected: route.selected,
+            selected: route.attempt.dialed,
             routing: route.routing,
             controller_secret: STANDARD.encode(secret),
             platform: if cfg!(target_os = "macos") {
@@ -184,6 +381,13 @@ impl Session {
         }
         last.clone().ok_or_else(|| "没有找到可用的网络".to_owned())
     }
+}
+
+/// Some network is there, so a failure is the route's.
+fn online() -> bool {
+    netdev::get_interfaces()
+        .into_iter()
+        .any(|card| card.is_up() && card.gateway.is_some() && name(card) != TUNNEL)
 }
 
 /// sing-box binds by the connection name on Windows, by the BSD name on

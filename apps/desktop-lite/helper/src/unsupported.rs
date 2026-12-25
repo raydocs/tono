@@ -7,6 +7,8 @@ use segue_helper::NrptRule;
 use segue_helper::wfp::WfpPlan;
 use segue_service::kernel::{KernelChild, KernelLauncher, LaunchRequest};
 use segue_service::machine::{Machine, NrptState, WfpState};
+use segue_service::paths::Paths;
+use segue_service::protocol::UpdateRun;
 use segue_service::release::ServiceControl;
 use segue_service::service::Service;
 use segue_service::status_feed::StatusFeed;
@@ -94,7 +96,16 @@ pub fn tunnel() -> Option<u64> {
     None
 }
 
-pub fn listen(_: &Args, _: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> io::Result<()> {
+pub type Caller<'a> = &'a ();
+
+pub fn update(_: &Paths, _: Caller<'_>, _: &UpdateRun) -> Vec<u8> {
+    Vec::new()
+}
+
+pub fn listen(
+    _: &Args,
+    _: impl Fn(Caller<'_>, &[u8]) -> Vec<u8> + Send + Sync + 'static,
+) -> io::Result<()> {
     Err(unsupported())
 }
 

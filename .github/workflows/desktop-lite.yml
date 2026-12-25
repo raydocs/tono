@@ -141,13 +141,15 @@ jobs:
       matrix:
         os: [windows-2025, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
       # v1.15.0-beta.6
       SING_BOX_COMMIT: ad93cbc1c4088f025dcc57842f66e76cb8c29085
+      SING_BOX_WINDOWS: a484ebee4dd0835ad6fab1b987f686774667a9532adf4ab586f07561be920125
+      SING_BOX_MACOS: 365e9c4fd5109d8fa95fa064ed9492379ccc37bc2150cc75a7cbf92e5e9ad955
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
@@ -169,11 +171,16 @@ jobs:
           set -euo pipefail
           git init -q "$RUNNER_TEMP/sing-box"
           cd "$RUNNER_TEMP/sing-box"
+          git config core.autocrlf false
           git fetch -q --depth=1 https://github.com/SagerNet/sing-box "$SING_BOX_COMMIT"
           git checkout -q FETCH_HEAD
-          CGO_ENABLED=0 go build -trimpath -tags with_gvisor,with_quic,with_utls,with_clash_api \
-            -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.15.0-beta.6 -w -s -buildid=" \
+          # The recipe of the released app's beta.6 change, so the same bytes.
+          CGO_ENABLED=0 GOAMD64=v2 go build -mod=readonly -trimpath \
+            -tags with_gvisor,with_quic,with_utls,with_clash_api \
+            -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.15.0-beta.6-tono-b6.1 -w -s -buildid=" \
             -o "$RUNNER_TEMP/out/" ./cmd/sing-box
+          cd "$RUNNER_TEMP/out"
+          echo "${{ runner.os == 'Windows' && env.SING_BOX_WINDOWS || env.SING_BOX_MACOS }} *$(ls)" | shasum -a 256 -c -
       - name: Collect
         run: |
           set -euo pipefail
@@ -202,13 +209,7 @@ jobs:
             mkdir -p "$1"
             cp apps/desktop-lite/target/"$2"/TonoLite* apps/desktop-lite/target/release/tono-lite-helper* lite/tono-lite-core* "$1"
             rm -f "$1"/*.d "$1"/*.pdb
-            if [ "$RUNNER_OS" = Windows ]; then
-              MSYS2_ARG_CONV_EXCL='*' "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" /Q "/DVersion=$version" \
-                "/DSource=$(cygpath -aw "$1")" "/DOutput=$(cygpath -aw "$1-out")" \
-                "$(cygpath -aw apps/desktop-lite/package/windows.iss)"
-            else
-              apps/desktop-lite/package/macos.sh "$version" "$1" "$1-out"
-            fi
+            apps/desktop-lite/package/pack.sh "$version" "$1" "$1-out"
           }
           pack plain release
           pack tested debug
@@ -218,6 +219,25 @@ jobs:
           for file in plain-out/*; do
             openssl cms -encrypt -binary -aes256 -outform DER -in "$file" \
               -out "packages/$(basename "$file").enc" apps/desktop-lite/package/download.pem
+          done
+      # Build 1 updates itself to build 2 from a feed on the runner. The key is
+      # made here and gone afterwards: no other build knows it.
+      - name: Build two versions for the update test
+        working-directory: apps/desktop-lite
+        run: |
+          set -euo pipefail
+          TONO_LITE_RELEASE_SEED=$(openssl rand -hex 32)
+          echo "::add-mask::$TONO_LITE_RELEASE_SEED"
+          echo "TONO_LITE_RELEASE_SEED=$TONO_LITE_RELEASE_SEED" >> "$GITHUB_ENV"
+          export TONO_LITE_RELEASE_SEED
+          TONO_LITE_UPDATE_KEY=$(cargo run -q -p tono-lite-release --example sign --locked -- key)
+          export TONO_LITE_UPDATE_KEY
+          for build in 1 2; do
+            TONO_LITE_BUILD=$build cargo build -p tono-lite -p tono-lite-helper --locked
+            folder="$GITHUB_WORKSPACE/build$build"
+            mkdir "$folder"
+            cp target/debug/TonoLite* target/debug/tono-lite-helper* ../../lite/tono-lite-core* "$folder"
+            rm -rf "$folder"/*.d "$folder"/*.pdb "$folder"/*.dSYM
           done
       # The helper starts only a core signed by its own publisher and answers
       # only an app signed by it. A certificate made for this run stands in.
@@ -232,10 +252,35 @@ jobs:
             $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($name, 'LocalMachine')
             $store.Open('ReadWrite'); $store.Add($public); $store.Close()
           }
-          foreach ($exe in Get-ChildItem lite/*.exe, session/*.exe) {
+          foreach ($exe in Get-ChildItem lite/*.exe, session/*.exe, build1/*.exe, build2/*.exe) {
             $signed = Set-AuthenticodeSignature $exe -Certificate $cert -HashAlgorithm SHA256
             if ($signed.Status -ne 'Valid') { throw "$exe : $($signed.StatusMessage)" }
           }
+      - name: Pack the two versions
+        run: |
+          set -euo pipefail
+          for build in 1 2; do
+            apps/desktop-lite/package/pack.sh "0.0.$build" "build$build" "build$build-out"
+          done
+      - name: Sign the new version
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=Tono Lite CI'
+          $signed = Set-AuthenticodeSignature (Get-ChildItem build2-out/*.exe) -Certificate $cert -HashAlgorithm SHA256
+          if ($signed.Status -ne 'Valid') { throw $signed.StatusMessage }
+      - name: Sign the release
+        run: |
+          set -euo pipefail
+          mkdir -p feed/downloads
+          cp build2-out/* feed/downloads/
+          name=$(ls feed/downloads)
+          sum=$(shasum -a 256 "feed/downloads/$name" | cut -c1-64)
+          system=$([ "$RUNNER_OS" = Windows ] && echo windows || echo macos)
+          cd apps/desktop-lite
+          cargo run -q -p tono-lite-release --example sign --locked -- \
+            release 2 0.0.2 "https://updates.example/downloads/$name" "$sum" 1 > "../../feed/$system.json"
       - name: Measure the app
         run: |
           set -euo pipefail
@@ -253,7 +298,7 @@ jobs:
           echo "WINDOW $(base64 < "lite-$RUNNER_OS-window.png" | tr -d '\r\n')"
       - name: Sign in, connect, change and lose the route, sign out
         if: always() && env.PYTHON != ''
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: '"$PYTHON" -u apps/desktop-lite/bench/session.py session'
       - name: Install the released app (Windows)
         if: always() && env.PYTHON != '' && runner.os == 'Windows'
@@ -280,8 +325,8 @@ jobs:
           sudo ditto -x -k released/Tono-*.zip /Applications
       - name: Install, update, connect and uninstall beside the released app
         if: always() && env.PYTHON != ''
-        timeout-minutes: 12
-        run: '"$PYTHON" -u apps/desktop-lite/bench/package.py session plain-out/* tested-out/*'
+        timeout-minutes: 15
+        run: '"$PYTHON" -u apps/desktop-lite/bench/package.py session plain-out/* tested-out/* build1-out/* feed'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: test-package-${{ matrix.os }}

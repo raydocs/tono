@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 # raydocs/segue-app branch claude/project-thread-gt96jz. Move the pin to a
 # main commit once that pull request merges.
-segue-client = { git = "https://github.com/raydocs/segue-app", rev = "42c8a14509a6f423fbfb95a34e39808f1ea2f07a" }
+segue-client = { git = "https://github.com/raydocs/segue-app", rev = "6f219cdfc131e7e140ca67cb20deb10772840c80" }
 tono-core = { path = "../tono-core" }
 
 [dev-dependencies]

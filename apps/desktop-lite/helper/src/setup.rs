@@ -24,7 +24,13 @@ pub fn install(owner: &str) -> io::Result<()> {
     }
     fs::create_dir_all(state)?;
     platform::prepare(&args)?;
-    platform::register(&args)
+    platform::register(&args)?;
+    // The last step, so whoever waits for this build finds it running.
+    fs::write(mark(&args), tono_lite_release::build().to_string())
+}
+
+fn mark(args: &crate::Args) -> std::path::PathBuf {
+    args.paths.bin_dir().join(tono_lite_release::INSTALLED)
 }
 
 /// Opens the lock, removes the service and deletes its state. When the lock
@@ -48,6 +54,7 @@ pub fn uninstall() -> io::Result<()> {
         }
         platform::unregister()?;
     }
+    let _ = fs::remove_file(mark(&args));
     match fs::remove_dir_all(args.paths.state_dir()) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),

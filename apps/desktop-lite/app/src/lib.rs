@@ -4,15 +4,16 @@ pub mod backend;
 
 use std::future::Future;
 
-use nsh_base::{button, input};
+use nsh_base::{button, input, switch};
 use nsh_core::Checked;
 use nsh_core::desktop::{QuitMode, WindowAttributes};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{
-    MenuItem, current_window, quit, set_quit_mode, set_tray, tray, window,
+    MenuItem, WindowRef, current_window, launch_at_login, on_reopen, quit, set_launch_at_login,
+    set_quit_mode, set_tray, tray, window,
 };
 use nsh_core::prelude::*;
-use tono_lite_core::{AccountView, Phase, copy};
+use tono_lite_core::{AccountView, Phase, UpdateView, copy};
 
 pub const SIZE: (i32, i32) = (320, 440);
 
@@ -25,6 +26,16 @@ fn native(registry: &mut Registry) {
 pub fn App() -> impl IntoElement {
     // Closing the window hides it. Quitting never releases the lock.
     set_quit_mode(QuitMode::Explicit);
+    let screen = Screen {
+        state: signal(shown()),
+        working: signal(false),
+        loading: signal(false),
+        page: signal(Page::Main),
+        // Made when first wanted, so a quiet start costs no window.
+        open: signal(!backend::session().account().quiet()),
+        window: signal(None),
+    };
+    start(screen);
     let mut attributes = WindowAttributes::default();
     attributes.close_on_press = Some(false);
     attributes.resizable = Some(false);
@@ -34,7 +45,8 @@ pub fn App() -> impl IntoElement {
         .title("Tono Lite")
         .default_size(size(px(SIZE.0 as f32), px(SIZE.1 as f32)))
         .attributes(attributes)
-        .content(content)
+        .open(screen.open)
+        .content(move || content(screen))
 }
 
 /// What the window shows: the helper's state, the account, and why the last
@@ -46,6 +58,7 @@ struct Shown {
     armed: bool,
     helper_missing: bool,
     account: AccountView,
+    update: Option<UpdateView>,
     problem: Option<String>,
 }
 
@@ -58,8 +71,15 @@ fn shown() -> Shown {
         // Nothing to press: the helper is missing or refused this app.
         helper_missing: view.phase == Phase::Failed && view.switch_disabled && !view.switch_on,
         account: session.account().view(),
+        update: session.update(),
         problem: None,
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Main,
+    Settings,
 }
 
 /// The window's state and the one action that may run at a time.
@@ -69,9 +89,31 @@ struct Screen {
     working: Signal<bool>,
     /// The routes are being fetched. Never holds up Disconnect.
     loading: Signal<bool>,
+    page: Signal<Page>,
+    open: Signal<bool>,
+    window: Signal<Option<WindowRef>>,
 }
 
 impl Screen {
+    fn show(self) {
+        self.open.set(true);
+        if let Some(window) = self.window.get_untracked() {
+            window.show();
+            window.focus();
+        }
+    }
+
+    fn toggle(self) {
+        match self.window.get_untracked() {
+            Some(window) if window.state().is_some_and(|s| s.visible) => window.hide(),
+            _ => self.show(),
+        }
+    }
+
+    fn signed_in(self) -> bool {
+        self.with(|s| s.account.email.is_some())
+    }
+
     fn with<T>(self, read: impl FnOnce(&Shown) -> T) -> T {
         self.state.with(read)
     }
@@ -97,8 +139,14 @@ impl Screen {
             return;
         }
         self.loading.set(true);
-        let session = backend::session();
-        let work = async move { session.account().refresh().await };
+        // The routes of the last start first, then the server's.
+        let saved = async { backend::session().account().restore() };
+        backend::run(saved, move |restored| {
+            if restored && !self.working.get_untracked() {
+                self.state.set(shown());
+            }
+        });
+        let work = async { backend::session().account().refresh().await };
         backend::run(work, move |result| {
             self.loading.set(false);
             if !self.working.get_untracked() {
@@ -107,6 +155,11 @@ impl Screen {
                 self.state.set(next);
             }
         });
+    }
+
+    /// Shows a problem that no action of [`Screen::act`] had.
+    fn tell(self, problem: &str) {
+        self.state.update(|s| s.problem = Some(problem.to_owned()));
     }
 
     fn press(self) {
@@ -122,18 +175,8 @@ impl Screen {
     }
 }
 
-fn content() -> impl IntoElement {
-    let screen = Screen {
-        state: signal(shown()),
-        working: signal(false),
-        loading: signal(false),
-    };
-    let win = current_window();
-    {
-        let win = win.clone();
-        win.clone().on_close_press(move |_| win.hide());
-    }
-
+/// What runs with or without a window: the helper's news and the tray icon.
+fn start(screen: Screen) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     backend::watch(tx);
     spawn(async move {
@@ -145,33 +188,22 @@ fn content() -> impl IntoElement {
             }
         }
     });
-    let signed_in = move || screen.with(|s| s.account.email.is_some());
-    if signed_in() {
+    if screen.state.with_untracked(|s| s.account.email.is_some()) {
         screen.load();
     }
+    on_reopen(move || screen.show());
 
     effect(move || {
         let (title, action) = (title(screen), action(screen));
-        let idle = !screen.working.get() && (signed_in() || screen.with(|s| s.armed));
+        let idle = !screen.working.get() && (screen.signed_in() || screen.with(|s| s.armed));
         let phase = screen.with(|s| s.phase);
-        let (toggle, show) = (win.clone(), win.clone());
         set_tray(
             tray()
                 .icon(ImageSrc::rgba(32, 32, icon(phase)))
                 .tooltip(format!("Tono Lite · {title}"))
-                .on_click(move |_| {
-                    if toggle.state().is_some_and(|s| s.visible) {
-                        toggle.hide();
-                    } else {
-                        toggle.show();
-                        toggle.focus();
-                    }
-                })
+                .on_click(move |_| screen.toggle())
                 .menu([
-                    MenuItem::new("打开 Tono Lite").on_select(move || {
-                        show.show();
-                        show.focus();
-                    }),
+                    MenuItem::new("打开 Tono Lite").on_select(move || screen.show()),
                     MenuItem::new(action)
                         .disabled(!idle)
                         .on_select(move || screen.press()),
@@ -180,19 +212,34 @@ fn content() -> impl IntoElement {
                 ]),
         );
     });
+}
+
+fn content(screen: Screen) -> impl IntoElement {
+    let win = current_window();
+    screen.window.set(Some(win.clone()));
+    win.clone().on_close_press(move |_| win.hide());
+    let signed_in = move || screen.signed_in();
+    let main = move || screen.page.get() == Page::Main;
 
     view()
         .flex_1()
         .p(px(20.0))
         .gap(px(14.0))
         .bg(pair(0xffffffff, 0x1b1d20ff))
-        // A lock that is still closed can be opened without an account.
-        .child(when(
-            move || signed_in() || screen.with(|s| s.armed),
-            move || connection(screen),
-        ))
-        .child(when(signed_in, move || routes(screen)))
-        .child(when(move || !signed_in(), move || sign_in(screen)))
+        .child(when(main, move || {
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .gap(px(14.0))
+                // A lock that is still closed can be opened without an account.
+                .child(when(
+                    move || signed_in() || screen.with(|s| s.armed),
+                    move || connection(screen),
+                ))
+                .child(when(signed_in, move || routes(screen)))
+                .child(when(move || !signed_in(), move || sign_in(screen)))
+        }))
+        .child(when(move || !main(), move || settings(screen)))
         .child(
             text(move || {
                 SharedString::from(screen.with(|s| s.problem.clone()).unwrap_or_default())
@@ -202,28 +249,168 @@ fn content() -> impl IntoElement {
             .text_color(|| pair(0xb3261eff, 0xff8a80ff))
             .style_when(move || screen.with(|s| s.problem.is_none()), |s| s.hidden()),
         )
-        .child(when(signed_in, move || {
+        .child(when(main, move || {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .justify_between()
+                .child(link(screen, "设置", move || {
+                    screen.page.set(Page::Settings)
+                }))
+                .child(when(
+                    move || screen.with(|s| s.update.is_some()),
+                    move || update_link(screen),
+                ))
+        }))
+}
+
+/// Everything that is not needed to connect.
+fn settings(screen: Screen) -> impl IntoElement {
+    let at_login = signal(false);
+    spawn(async move { at_login.set(launch_at_login().await) });
+    let quiet = signal(backend::session().account().quiet());
+    let saved = signal(None::<String>);
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .gap(px(16.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
                 .child(
+                    text("设置")
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink),
+                )
+                .child(link(screen, "完成", move || screen.page.set(Page::Main))),
+        )
+        .child(option(at_login, "开机时自动打开", move |on| {
+            spawn(async move {
+                let failed = set_launch_at_login(on).await.is_err();
+                // macOS may first wait for a yes in its own settings.
+                at_login.set(launch_at_login().await);
+                if failed {
+                    screen.tell("系统没有接受这个设置");
+                }
+            });
+        }))
+        .child(option(
+            quiet,
+            "打开时只显示图标",
+            move |on| match backend::session().account().set_quiet(on) {
+                Ok(()) => quiet.set(on),
+                Err(problem) => screen.tell(&problem),
+            },
+        ))
+        .child(row(
+            text(move || {
+                SharedString::from(match screen.with(|s| s.update.clone()) {
+                    Some(update) => format!("新版本 {}", update.version),
+                    None => format!("版本 {}", env!("CARGO_PKG_VERSION")),
+                })
+            }),
+            view()
+                .child(when(
+                    move || screen.with(|s| s.update.is_some()),
+                    move || update_link(screen),
+                ))
+                .child(when(
+                    move || screen.with(|s| s.update.is_none()) && backend::session().updates(),
+                    move || {
+                        link(screen, "检查更新", move || {
+                            screen.act(async {
+                                backend::session().check_update().await;
+                                Ok(())
+                            });
+                        })
+                    },
+                )),
+        ))
+        .child(row(
+            text("诊断信息"),
+            view()
+                .child(when(
+                    move || saved.with(Option::is_none),
+                    move || {
+                        link(screen, "导出", move || {
+                            backend::run(
+                                async { backend::session().export_diagnostics().await },
+                                move |result| match result {
+                                    Ok(file) => {
+                                        saved.set(Some(file.display().to_string()));
+                                        drop(reveal_path(file));
+                                    }
+                                    Err(problem) => screen.tell(&problem),
+                                },
+                            );
+                        })
+                    },
+                ))
+                .child(when(
+                    move || saved.with(Option::is_some),
+                    move || text("已保存").text_size(px(12.0)).text_color(muted),
+                )),
+        ))
+        .child(when(
+            move || screen.signed_in(),
+            move || {
+                row(
                     text(move || {
                         SharedString::from(
                             screen.with(|s| s.account.email.clone()).unwrap_or_default(),
                         )
-                    })
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .number_of_lines(1)
-                    .text_size(px(12.0))
-                    .text_color(muted),
+                    }),
+                    link(screen, "退出登录", move || {
+                        screen.page.set(Page::Main);
+                        screen.act(async { backend::session().sign_out().await });
+                    }),
                 )
-                .child(link(screen, "退出登录", move || {
-                    let session = backend::session();
-                    screen.act(async move { session.sign_out().await });
-                }))
-        }))
+            },
+        ))
+}
+
+fn update_link(screen: Screen) -> impl IntoElement {
+    link(screen, "更新并重新打开", move || {
+        screen.act(async { backend::session().install_update().await });
+    })
+}
+
+/// What it is, and what can be done about it.
+fn row(what: Text, action: impl IntoElement) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            what.flex_1()
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_size(px(14.0))
+                .text_color(ink),
+        )
+        .child(action)
+}
+
+fn option(
+    on: Signal<bool>,
+    label: &'static str,
+    change: impl Fn(bool) + 'static,
+) -> impl IntoElement {
+    row(
+        text(label),
+        switch()
+            .checked(move || on.get())
+            .on_change(move |&on: &bool| change(on))
+            .accessibility_label(label)
+            .track_class(
+                "w-10 rounded-full p-0.5 bg-[#80878d66] checked:bg-[#1c7c54] transition-colors",
+            )
+            .thumb_class("size-5 rounded-full bg-white checked:translate-x-4 transition-transform"),
+    )
 }
 
 fn title(screen: Screen) -> &'static str {

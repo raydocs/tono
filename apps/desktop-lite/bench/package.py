@@ -1,6 +1,9 @@
 """The test installer on a throwaway machine, beside the released app.
 
-python package.py <session folder> <installer> <installer with the debug app>
+python package.py <session folder> <installer> <installer with the debug app> <build 1> <feed>
+
+The last two are for the update: build 1's installer, and a folder with the
+signed release of build 2 and its installer.
 
 Installs the first, installs the second over it (its app can sign in at
 session.py's server), connects, ends the service, installs again while
@@ -9,18 +12,21 @@ was, and nothing of the light one may be left. Needs administrator or root:
 only for a hosted CI runner.
 """
 
+import functools
 import hashlib
+import http.server
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import psutil
 
 import session as s
 
-PLAIN, TESTED = sys.argv[2:4]
+PLAIN, TESTED, FIRST, FEED = sys.argv[2:6]
 if s.WINDOWS:
     PROGRAM = os.path.join(os.environ["ProgramFiles"], "Tono Lite")
     s.APP, s.HELPER, s.CORE = (
@@ -140,6 +146,62 @@ def released_connection():
     return subprocess.Popen([*s.SUDO, s.NODE_CORE, "run", "-c", config], stdout=log, stderr=log)
 
 
+def app_runs():
+    names = ("TonoLite.exe",) if s.WINDOWS else ("TonoLite",)
+    return next((p.pid for p in psutil.process_iter(["name"]) if p.info["name"] in names), None)
+
+
+def updates_itself():
+    print("SESSION -- build 1 updates itself while connected")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=os.path.abspath(FEED))
+    feed = http.server.ThreadingHTTPServer(("127.0.0.1", 18091), handler)
+    threading.Thread(target=feed.serve_forever, daemon=True).start()
+    s.ENV["TONO_LITE_FEED"] = "http://127.0.0.1:18091"
+    if not s.WINDOWS:
+        # `open` starts an app with the session's environment, not its caller's.
+        for name in ("TONO_LITE_FEED", "TONO_LITE_API"):
+            s.run("launchctl", "setenv", name, s.ENV[name])
+        forget_keychain()
+    expect("build 1 installs", install(FIRST))
+    app("sign-in", s.EMAIL, s.CODE)
+    app("connect")
+    expect("connect", until(lambda: s.phase() == "connected", 25) is not None)
+    mark = os.path.join(os.path.dirname(s.HELPER), "installed-build")
+    build = lambda: open(mark).read().strip() if os.path.exists(mark) else ""
+    expect("it is build 1", build() == "1", build())
+    before = service()
+    started = time.monotonic()
+    said = os.path.join(s.WORK, "update.json")
+    # Ends without an answer when it works: the installer ends it.
+    subprocess.Popen([s.APP, "update", said], env=s.ENV)
+    blocked = True
+    while time.monotonic() - started < 120 and build() != "2" and not os.path.exists(said):
+        blocked = blocked and fetch(s.AI_NAME, timeout=1) in (None, "home")
+        time.sleep(0.3)
+    said = open(said, encoding="utf-8").read() if os.path.exists(said) else ""
+    expect("build 2 is installed", build() == "2", f"{time.monotonic() - started:.1f} s {said}")
+    expect("AI never went out directly", blocked)
+    expect("the service runs the new copy", service() not in (None, before))
+    expect("the app opens again", until(app_runs, 40) is not None)
+    # Without a certificate a new Mac build may not read the old one's
+    # keychain entries unasked, so the window is closed before anything else.
+    took = until(lambda: s.phase() == "connected", 30)
+    expect("it is connected again by itself", took is not None, f"{time.monotonic() - started:.1f} s in all")
+    expect("AI leaves through the home gateway", fetch(s.AI_NAME) == "home")
+    if s.WINDOWS:
+        s.run("taskkill", "/F", "/IM", "TonoLite.exe", check=False)
+    else:
+        s.run("pkill", "-x", "TonoLite", check=False)
+        forget_keychain()
+    expect("it uninstalls", uninstall())
+    expect("no file is left", not files_left(), files_left())
+
+
+def files_left():
+    look = ["cmd", "/c", "dir"] if s.WINDOWS else ["ls", "-d"]
+    return [f for f in FILES if subprocess.run([*s.SUDO, *look, f], capture_output=True).returncode == 0]
+
+
 def scenario():
     expect("the released app is installed", os.path.isdir(RELEASED))
     released_before, network_before = released(), network()
@@ -155,7 +217,7 @@ def scenario():
     expect("the package installs", install(TESTED))
     expect("the service runs the new copy", service() not in (None, before))
     answer = app("sign-in", s.EMAIL, s.CODE)
-    expect("signing in works", answer.get("account", {}).get("routes") == list(s.ROUTES), answer.get("error", ""))
+    expect("signing in works", answer.get("account", {}).get("routes") == s.NAMES, answer.get("error", ""))
 
     other = released_connection()
     until(lambda: getattr(psutil.net_if_stats().get(RELEASED_TUNNEL), "isup", False), 15)
@@ -189,8 +251,7 @@ def scenario():
     print("SESSION -- uninstalled while connected")
     expect("it uninstalls", uninstall())
     expect("the account was signed out", s.Accounts.token is None)
-    left = [f for f in FILES if subprocess.run([*s.SUDO, *(["cmd", "/c", "dir", f] if s.WINDOWS else ["ls", "-d", f])],
-                                               capture_output=True).returncode == 0]
+    left = files_left()
     expect("no file is left", not left, left)
     expect("no service is left", service() is None)
     if s.WINDOWS:
@@ -202,6 +263,15 @@ def scenario():
     expect("AI is direct again", until(lambda: opens("api.anthropic.com"), 15) is not None)
     expect("an ordinary site is direct", fetch("example.com"))
     expect("the released app is as before", released() == released_before)
+    updates_itself()
+    expect("the firewall and DNS are as before", network() == network_before, network())
+
+
+def forget_keychain():
+    """Without a certificate each build is a different program to the
+    keychain, which would ask at the screen before showing it an entry."""
+    while subprocess.run(["security", "delete-generic-password", "-s", "Tono Lite"], capture_output=True).returncode == 0:
+        pass
 
 
 # Until the first install the node's core comes from the session folder.
@@ -212,11 +282,8 @@ prepare_node = s.prepare
 def prepare():
     prepare_node()
     if not s.WINDOWS:
-        # session.py's copy left its installation id. Without a certificate
-        # each build is a different program to the keychain, which would ask
-        # at the screen before showing it to this one.
-        while subprocess.run(["security", "delete-generic-password", "-s", "Tono Lite"], capture_output=True).returncode == 0:
-            pass
+        # session.py's copy left its installation id.
+        forget_keychain()
     s.CORE = installed
 
 
