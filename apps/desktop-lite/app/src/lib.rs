@@ -45,13 +45,13 @@ struct Shown {
 
 fn shown() -> Shown {
     let view = backend::session().view();
+    let failed = view.phase == Phase::Failed;
     Shown {
         phase: view.phase,
         armed: view.switch_on,
-        detail: view
-            .alert
-            .and_then(|alert| alert.error)
-            .filter(|_| view.phase == Phase::Failed),
+        // Nothing to press: the helper is missing or refused this app.
+        detail: (failed && view.switch_disabled && !view.switch_on)
+            .then(|| "后台服务没有运行".to_owned()),
     }
 }
 

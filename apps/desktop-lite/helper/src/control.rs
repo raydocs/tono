@@ -14,8 +14,9 @@ use segue_service::paths::Paths;
 use serde_json::json;
 use tono_core::config::HOME_SOCKS5_OUTBOUND_NAME;
 
-/// Any HTTP answer proves the node and the gateway behind it.
-const PROBE_URL: &str = "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204";
+/// Any answer proves the node and the gateway behind it. sing-box ignores a
+/// plain `http:` address here and asks this one instead.
+const PROBE_URL: &str = "https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often a connected route is checked again.
 const RECHECK: Duration = Duration::from_secs(15);

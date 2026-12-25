@@ -37,6 +37,7 @@ UUID = "11111111-1111-4111-8111-111111111111"
 SUDO = [] if WINDOWS else ["sudo", "-n", "-E"]
 
 results = []
+sys.stdout.reconfigure(encoding="utf-8")
 
 
 def run(*command, check=True):
@@ -156,7 +157,11 @@ def prepare():
         raise SystemExit("unexpected key pair order")
     page(18080, "node")
     page(18081, "home")
-    # The borrowed handshake needs a real TLS 1.3 server.
+    card = network_card()
+    print("SESSION card", card)
+    # The helper's own probe needs a certificate the system trusts, so that one
+    # host goes on to the internet, past the client's tunnel. The borrowed
+    # handshake needs a real TLS 1.3 server.
     node = {
         "log": {"level": "info"},
         "inbounds": [
@@ -171,8 +176,12 @@ def prepare():
              "tls": {"enabled": True, "min_version": "1.3",
                      "certificate": cert.strip().splitlines(), "key": key.strip().splitlines()}},
         ],
-        "outbounds": [{"type": "direct", "tag": "out"}],
-        "route": {"rules": [
+        "dns": {"servers": [{"type": "udp", "tag": "dns", "server": "1.1.1.1", "bind_interface": card}]},
+        "outbounds": [{"type": "direct", "tag": "out"},
+                      {"type": "direct", "tag": "internet", "bind_interface": card,
+                       "domain_resolver": {"server": "dns", "strategy": "ipv4_only"}}],
+        "route": {"default_domain_resolver": "dns", "rules": [
+            {"inbound": ["home"], "domain_suffix": ["gstatic.com"], "action": "route", "outbound": "internet"},
             {"inbound": ["home"], "action": "route", "outbound": "out",
              "override_address": "127.0.0.1", "override_port": 18081},
             {"inbound": ["node"], "ip_cidr": [f"{HOME}/32"], "action": "route", "outbound": "out",
@@ -194,8 +203,6 @@ def prepare():
     for name, value in (("node.json", node), ("profile.json", profile)):
         with open(os.path.join(WORK, name), "w", encoding="utf-8") as file:
             json.dump(value, file)
-    card = network_card()
-    print("SESSION card", card)
     if WINDOWS:
         # Otherwise a second address turns DHCP off and the runner goes dark.
         run("netsh", "interface", "ipv4", "set", "interface", card, "dhcpstaticipcoexistence=enabled")

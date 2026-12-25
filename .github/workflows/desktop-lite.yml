@@ -112,6 +112,27 @@ jobs:
           echo "SIZE Segue.app without its kernel $(du -sm "$app" | cut -f1) MB"
           "$RUNNER_TEMP/venv/bin/python" apps/desktop-lite/bench/measure.py segue-macos "$app/Contents/MacOS/Segue"
 
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: apps/desktop-lite
+      - name: Format, lint and test
+        working-directory: apps/desktop-lite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt -p tono-lite -p tono-lite-core -p tono-lite-helper -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
   # One source tree, built, driven and measured on both systems.
   lite:
     strategy:
@@ -135,14 +156,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: apps/desktop-lite
-      - name: Check and build
+          cache-on-failure: true
+      - name: Build
         working-directory: apps/desktop-lite
-        run: |
-          set -euo pipefail
-          cargo fmt -p tono-lite -p tono-lite-core -p tono-lite-helper -- --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
-          cargo build --release --workspace --locked
+        run: cargo build --release --workspace --locked
       - name: Build sing-box
         run: |
           set -euo pipefail
