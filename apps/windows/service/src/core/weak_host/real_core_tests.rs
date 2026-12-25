@@ -1,6 +1,6 @@
 //! The pinned sing-box.exe on a real Windows network stack, started and stopped by the Service's
 //! own Core manager: a TUN that carries traffic, a recovery after a crash, and a disconnect that
-//! leaves the physical adapter as it was. Traffic goes out directly; no node is involved, and the
+//! leaves the physical adapter as it was. The probe goes out directly; no node is involved, and the
 //! kill switch stays disarmed so that a failure cannot cut the runner off.
 //!
 //! It changes the host's routes, so it runs only where `TONO_REAL_SING_BOX` names the binary.
@@ -8,10 +8,14 @@
 
 use super::{Interface, native, record_path};
 use crate::core::manager::CORE_MANAGER;
+use crate::direct_domains::{
+    CLAUDE_HOME_DOMAINS, CLAUDE_HOME_IPV4_CIDRS, CLOUD_VIDEO_DOMAINS,
+};
 use crate::core::{ClashConfig, CoreConfig, OwnerIdentity, WriterConfig};
 use anyhow::{Context as _, Result, ensure};
+use serde_json::{Value, json};
 use std::io::{Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceAliasToLuid, ConvertInterfaceIndexToLuid, GetBestInterface,
@@ -20,14 +24,26 @@ use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::AF_INET;
 
 const TUN_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
-const PROBE: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+const PROBE_HOST: &str = "github.com";
 
-fn physical_interface() -> Result<Interface> {
+/// Looked up before connecting. Tono never sends a public resolver's address DIRECT, so the usual
+/// 1.1.1.1 cannot be the probe.
+fn probe_address() -> Result<Ipv4Addr> {
+    (PROBE_HOST, 80)
+        .to_socket_addrs()?
+        .find_map(|address| match address.ip() {
+            IpAddr::V4(address) => Some(address),
+            IpAddr::V6(_) => None,
+        })
+        .context("the probe host has no IPv4 address")
+}
+
+fn physical_interface(probe: Ipv4Addr) -> Result<Interface> {
     let mut index = 0;
     let mut luid = NET_LUID_LH::default();
     // SAFETY: valid out pointers; the address is in network byte order.
     unsafe {
-        let status = GetBestInterface(u32::from_ne_bytes(PROBE.octets()), &mut index);
+        let status = GetBestInterface(u32::from_ne_bytes(probe.octets()), &mut index);
         ensure!(status == 0, "GetBestInterface failed: {status}");
         let status = ConvertInterfaceIndexToLuid(index, &mut luid);
         ensure!(status == 0, "ConvertInterfaceIndexToLuid failed: {status}");
@@ -47,15 +63,45 @@ fn weak_host_send(interface: Interface) -> Result<bool> {
 }
 
 /// The local address of a connection that got a real HTTP answer.
-fn answered_from() -> Result<IpAddr> {
+fn answered_from(probe: Ipv4Addr) -> Result<IpAddr> {
     let timeout = Duration::from_secs(3);
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((PROBE, 80)), timeout)?;
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((probe, 80)), timeout)?;
     stream.set_read_timeout(Some(timeout))?;
-    stream.write_all(b"GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")?;
+    write!(stream, "GET / HTTP/1.1\r\nHost: {PROBE_HOST}\r\nConnection: close\r\n\r\n")?;
     let mut head = [0_u8; 5];
     stream.read_exact(&mut head)?;
     ensure!(&head == b"HTTP/", "not an HTTP answer: {head:?}");
     Ok(stream.local_addr()?.ip())
+}
+
+/// The compiler's template with an exit that is never dialed: the probe takes the DIRECT rule.
+fn document(probe: Ipv4Addr) -> Value {
+    let mut runtime: Value = serde_json::from_str(include_str!(
+        "../../../../../../tooling/scripts/sing-box/runtime-template.json"
+    ))
+    .expect("the runtime template is JSON");
+    runtime["log"]["level"] = json!("info");
+    runtime["inbounds"][0]["interface_name"] = json!("Tono");
+    runtime["experimental"]["clash_api"]["external_controller"] = json!("127.0.0.1:9097");
+    runtime["experimental"]["clash_api"]["secret"] = json!("ab".repeat(32));
+    runtime["outbounds"] = json!([
+        {"type": "hysteria2", "tag": "Unused", "server": "203.0.113.7", "server_port": 443,
+         "password": "unused", "tls": {"enabled": true, "server_name": "example.com"}},
+        {"type": "selector", "tag": "Tono-Exit", "outbounds": ["Unused"], "default": "Unused"},
+        {"type": "direct", "tag": "Tono-China-Direct"}
+    ]);
+    // A DIRECT address is admitted only after every protected destination is pinned to the exit.
+    runtime["route"]["rules"].as_array_mut().expect("the template has rules").extend([
+        json!({"network": "tcp", "domain_suffix": CLOUD_VIDEO_DOMAINS.as_slice(),
+               "action": "route", "outbound": "Tono-Exit"}),
+        json!({"network": "tcp", "domain_suffix": CLAUDE_HOME_DOMAINS.as_slice(),
+               "action": "route", "outbound": "Tono-Exit"}),
+        json!({"network": "tcp", "ip_cidr": CLAUDE_HOME_IPV4_CIDRS.as_slice(),
+               "action": "route", "outbound": "Tono-Exit"}),
+        json!({"network": "tcp", "ip_cidr": [format!("{probe}/32")], "port": 80,
+               "action": "route", "outbound": "Tono-China-Direct"}),
+    ]);
+    runtime
 }
 
 async fn eventually(what: &str, mut check: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -75,9 +121,14 @@ async fn core_pid() -> Option<u32> {
     manager.running_core_config().await.map(|(instance, _)| instance.pid)
 }
 
-async fn session(physical: Interface, config: ClashConfig, owner: OwnerIdentity) -> Result<()> {
+async fn session(
+    probe: Ipv4Addr,
+    physical: Interface,
+    config: ClashConfig,
+    owner: OwnerIdentity,
+) -> Result<()> {
     CORE_MANAGER.lock().await.start_core(config, owner).await.context("connect")?;
-    eventually("traffic goes through the TUN", || Ok(answered_from()? == TUN_ADDRESS)).await?;
+    eventually("traffic goes through the TUN", || Ok(answered_from(probe)? == TUN_ADDRESS)).await?;
     // The behavior this record exists for. If a later core stops doing it, this says so.
     eventually("sing-box turned weak host send off", || Ok(!weak_host_send(physical)?)).await?;
     ensure!(record_path().exists(), "the original setting must be on disk while connected");
@@ -92,7 +143,7 @@ async fn session(physical: Interface, config: ClashConfig, owner: OwnerIdentity)
         ensure!(Instant::now() < deadline, "the watchdog did not restart the core");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    eventually("traffic goes through the TUN again", || Ok(answered_from()? == TUN_ADDRESS)).await?;
+    eventually("traffic goes through the TUN again", || Ok(answered_from(probe)? == TUN_ADDRESS)).await?;
     ensure!(!weak_host_send(physical)?, "a restarted core still has the setting off");
     Ok(())
 }
@@ -103,20 +154,16 @@ async fn connect_recover_and_disconnect_leave_the_adapter_as_it_was() -> Result<
         eprintln!("skipping: TONO_REAL_SING_BOX is not set");
         return Ok(());
     };
+    // The watchdog's reasons for not restarting go only to the log.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let probe = probe_address().context("the runner must be online before the test")?;
     let root = std::env::temp_dir().join(format!("tono-real-core-{}", std::process::id()));
     std::fs::create_dir_all(&root)?;
     let config_path = root.join("config.json");
-    // Tono's own TUN settings, with a direct exit in place of a node.
-    let document = serde_json::json!({
-        "log": { "level": "info" },
-        "inbounds": [{
-            "type": "tun", "tag": "Tono-TUN", "interface_name": "Tono",
-            "address": ["198.18.0.1/30"], "dns_address": ["198.18.0.2"], "dns_mode": "disabled",
-            "auto_route": true, "strict_route": false, "mtu": 1500, "multi_queue": false
-        }],
-        "outbounds": [{ "type": "direct", "tag": "direct" }],
-        "route": { "auto_detect_interface": true, "final": "direct" }
-    });
+    let document = document(probe);
+    // The watchdog admits the document again before a restart and only logs a refusal.
+    crate::core::sing_box_runtime::admit_owned_runtime(&document.to_string())
+        .map_err(|error| anyhow::anyhow!("the test document is not one Tono starts: {error}"))?;
     std::fs::write(&config_path, serde_json::to_vec_pretty(&document)?)?;
     let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
     let config = ClashConfig {
@@ -135,12 +182,12 @@ async fn connect_recover_and_disconnect_leave_the_adapter_as_it_was() -> Result<
     let owner = OwnerIdentity::Windows { sid: "S-1-5-32-544".to_owned() };
 
     ensure!(!tun_present(), "a Tono adapter already exists");
-    let direct = answered_from().context("the runner must be online before the test")?;
-    let physical = physical_interface()?;
+    let direct = answered_from(probe).context("the runner must be online before the test")?;
+    let physical = physical_interface(probe)?;
     let original = weak_host_send(physical)?;
     native::set(physical, true)?;
 
-    let connected = session(physical, config, owner).await;
+    let connected = session(probe, physical, config, owner).await;
     let stopped = CORE_MANAGER.lock().await.stop_core().await;
     let restored = weak_host_send(physical);
     let forgotten = !record_path().exists();
@@ -156,7 +203,7 @@ async fn connect_recover_and_disconnect_leave_the_adapter_as_it_was() -> Result<
     ensure!(restored?, "disconnect must turn weak host send back on");
     ensure!(forgotten, "a restored setting must not stay recorded");
     eventually("the TUN is gone and the network works", || {
-        Ok(!tun_present() && answered_from()? == direct)
+        Ok(!tun_present() && answered_from(probe)? == direct)
     })
     .await?;
     std::fs::remove_dir_all(&root)?;
