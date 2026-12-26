@@ -70,7 +70,11 @@ fn admit(text: &str) -> Result<Admitted, &'static str> {
         return Err("excluded addresses");
     }
     let route = document["route"].take();
-    let dns = document["dns"].take();
+    let mut dns = document["dns"].take();
+    // An expired name is answered at once and refreshed behind. Otherwise each
+    // expiry waits for a lookup through the gateway, and when the route is
+    // dead that wait is no connection `control` could see going unanswered.
+    dns["optimistic"] = json!({"enabled": true, "timeout": "1h"});
     let mut outbounds = document["outbounds"].take();
     keep_alive(&mut outbounds);
     let document = json!({
@@ -188,6 +192,9 @@ mod tests {
         let document: Value = serde_json::from_str(&admitted.document).unwrap();
         assert_eq!(document["inbounds"][1]["listen"], DNS_LISTEN.0);
         assert_eq!(document["route"], compiled()["route"]);
+        let mut dns = compiled()["dns"].take();
+        dns["optimistic"] = json!({"enabled": true, "timeout": "1h"});
+        assert_eq!(document["dns"], dns);
         assert!(admitted.control.contains("127.0.0.1:29191"));
     }
 
