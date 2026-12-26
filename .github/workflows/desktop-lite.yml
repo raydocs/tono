@@ -141,7 +141,7 @@ jobs:
       matrix:
         os: [windows-2025, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 80
     defaults:
       run:
         shell: bash
@@ -301,6 +301,10 @@ jobs:
         if: always() && env.PYTHON != ''
         timeout-minutes: 15
         run: '"$PYTHON" -u apps/desktop-lite/bench/session.py session'
+      - name: Take the node and the network away
+        if: always() && env.PYTHON != ''
+        timeout-minutes: 20
+        run: '"$PYTHON" -u apps/desktop-lite/bench/drops.py session'
       - name: Install the released app (Windows)
         if: always() && env.PYTHON != '' && runner.os == 'Windows'
         shell: pwsh
