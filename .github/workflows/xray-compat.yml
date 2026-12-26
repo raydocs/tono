@@ -1,0 +1,116 @@
+name: Xray compatibility
+
+# Every Monday, after toolchain-drift: takes the newest Xray release and connects
+# every sing-box core customers still run (tooling/ops/xray-compat/shipped-cores.txt)
+# to it, using the configuration Tono deploys. The result is kept in one issue.
+# It never changes the pin and never touches an exit; in November 2026 an exit
+# upgrade that skipped this question had to be rolled back.
+on:
+  schedule:
+    - cron: "0 20 * * 0" # Monday 04:00 Asia/Shanghai
+  workflow_dispatch:
+    inputs:
+      xray_tag:
+        description: Xray release tag to test. Empty means the newest release.
+        required: false
+        type: string
+      report:
+        description: Update the tracking issue with the result.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: "1.27.1"
+          cache: false
+
+      - name: Fetch the Xray release and check its digest
+        id: xray
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.xray_tag }}
+        run: |
+          set -euo pipefail
+          tag=${REQUESTED:-$(gh api repos/XTLS/Xray-core/releases/latest --jq .tag_name)}
+          [[ $tag =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { echo "unexpected tag: $tag" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/xray" && cd "$RUNNER_TEMP/xray"
+          gh release download "$tag" --repo XTLS/Xray-core \
+            --pattern Xray-linux-64.zip --pattern Xray-linux-64.zip.dgst
+          sum=$(sed -nE 's/^SHA2?-?256[^=]*= *//p' Xray-linux-64.zip.dgst)
+          echo "$sum  Xray-linux-64.zip" | sha256sum --check
+          unzip -q Xray-linux-64.zip xray
+          ./xray version
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build the shipped sing-box cores
+        # go install checks each module against the Go checksum database.
+        run: |
+          set -euo pipefail
+          grep -v '^#' tooling/ops/xray-compat/shipped-cores.txt | while read -r version; do
+            GOBIN="$RUNNER_TEMP/$version" go install \
+              -tags with_gvisor,with_quic,with_utls,with_clash_api -ldflags=-checklinkname=0 \
+              "github.com/sagernet/sing-box/cmd/sing-box@$version"
+          done
+
+      - name: Connect every core to it
+        id: compat
+        run: |
+          set -uo pipefail
+          cores=()
+          while read -r version; do
+            cores+=(--sing-box "$version=$RUNNER_TEMP/$version/sing-box")
+          done < <(grep -v '^#' tooling/ops/xray-compat/shipped-cores.txt)
+          python3 tooling/ops/xray-compat/check_compat.py \
+            --xray "$RUNNER_TEMP/xray/xray" "${cores[@]}" > "$RUNNER_TEMP/compat.md"
+          status=$?
+          cat "$RUNNER_TEMP/compat.md"
+          cat "$RUNNER_TEMP/compat.md" >> "$GITHUB_STEP_SUMMARY"
+          # A crash prints no table and must not be read as "not compatible".
+          grep -q '^| Check ' "$RUNNER_TEMP/compat.md" || exit 1
+          python3 tooling/ops/node-home/probe_xray_capabilities.py --xray-bin "$RUNNER_TEMP/xray/xray" \
+            > /dev/null && probe=pass || probe='**FAIL**'
+          echo "| node-home capabilities probe | $probe |  |" | tee -a "$RUNNER_TEMP/compat.md" "$GITHUB_STEP_SUMMARY"
+          [ "$status" = 0 ] && [ "$probe" = pass ] && ready=yes || ready=no
+          echo "ready=$ready" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the tracking issue
+        if: github.event_name == 'schedule' || inputs.report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.xray.outputs.tag }}
+          READY: ${{ steps.compat.outputs.ready }}
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^XRAY_VERSION = "\([^"]*\)".*/\1/p' tooling/scripts/provision-tono-node.py)
+          if [ "$READY" = yes ]; then
+            title="Xray $TAG: every shipped client connects (exits pin $pin)"
+          else
+            title="Xray $TAG: NOT ready for the exits (they pin $pin)"
+          fi
+          {
+            echo "Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            cat "$RUNNER_TEMP/compat.md"
+            echo
+            echo "If everything passes: bump \`XRAY_VERSION\` and its digests in \`provision-tono-node.py\` and \`provision-reality-node.rb\`, add the version to \`VERIFIED_NODE_HOME_XRAY_VERSIONS\`, upgrade one exit, watch it for a few days, then do the rest one at a time. Keep the old binary for rollback."
+          } > "$RUNNER_TEMP/issue.md"
+          existing=$(gh issue list --state open --label xray-compat --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            gh label create xray-compat --description "Newest Xray against the shipped clients" --color C5DEF5 2>/dev/null || true
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md" --label xray-compat
+          fi

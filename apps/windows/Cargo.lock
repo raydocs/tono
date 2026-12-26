@@ -15,6 +15,12 @@ dependencies = [
 
 [[package]]
 name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -512,6 +518,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "segue-client"
+version = "0.1.0"
+source = "git+https://github.com/raydocs/segue-app?rev=7245d38d137a1415189ea08d0dc1245cc5a9d4dc#7245d38d137a1415189ea08d0dc1245cc5a9d4dc"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -734,7 +754,7 @@ name = "tono-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.23.1",
  "ed25519-dalek",
  "nix",
  "rand",
@@ -745,6 +765,16 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "tono-segue-core"
+version = "0.1.0"
+dependencies = [
+ "segue-client",
+ "serde_json",
+ "serde_yaml_ng",
+ "tono-core",
 ]
 
 [[package]]

@@ -34,6 +34,7 @@ const WINDOWS_PATHS = [
   'apps/windows/crates/**',
   'apps/windows/service/**',
   'apps/windows/app/**',
+  'tooling/scripts/prepare-windows-sing-box.sh',
   'tooling/scripts/sing-box/three-tier-template.json',
   'tooling/scripts/sing-box/ai-home-template.json',
   'tooling/scripts/sing-box/fixtures/alpha9-clash-rules.json',

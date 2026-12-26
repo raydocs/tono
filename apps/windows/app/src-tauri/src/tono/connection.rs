@@ -68,7 +68,7 @@ use std::{error::Error as _, net::IpAddr, sync::Arc, time::Duration};
 use tono_logging::{Type, logging};
 use tono_service_protocol::{
     KillSwitchConfig, KillSwitchStatus, KillSwitchStatusMode, OwnerSessionProof, ProxyEndpoint,
-    ProxyProtocol, RuntimeBundle, ServiceLifecycleState, ServiceStatusSnapshot, StageRuntimeOutcome,
+    ProxyProtocol, RuntimeBundle, ServiceLifecycleState, ServiceStatusSnapshot,
 };
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use tauri::AppHandle;
@@ -76,7 +76,7 @@ use tono_plugin_core::{MihomoExt as _, models::Protocol};
 use tokio_util::sync::CancellationToken;
 use tono_core::{
     EXIT_GROUP_NAME,
-    config::{self, RuntimePorts, build_owned_runtime_with_ports},
+    config::{self, RuntimePorts},
     connection::{ConnectStage, ReconnectBackoff},
     node::ValidatedNode,
 };
@@ -95,7 +95,7 @@ use crate::{
 
 pub use crate::tono::connection_health::{
     CORE_MISSING_SUSTAINED_SAMPLES, CoreSample, HEALTH_FAILURE_THRESHOLD, HealthLegs, NETWORK_EVENT_DEBOUNCE,
-    NetworkChangeOutcome, classify_core_sample, connection_loop_continues, core_change_fires,
+    NetworkChangeOutcome, ProbeFailure, classify_core_sample, connection_loop_continues, core_change_fires,
     health_threshold_reached, kill_switch_unhealthy, kill_switch_unhealthy_for_monitor,
     monitor_requires_reconnect, network_event_fires, owned_direct_reload_in_flight,
     protected_dns_unhealthy, startup_resume_guards_hold, startup_runtime_is_resume_candidate,

@@ -228,7 +228,7 @@ class CertificationTests(unittest.TestCase):
         self.assertEqual(list(args.output.iterdir()), [])
 
     def test_side_candidate_manifest_does_not_claim_the_frozen_m0_pin(self):
-        candidate = json.loads((c.ROOT / "tooling/scripts/sing-box/candidates/v1.15.0-alpha.13.json").read_text())
+        candidate = json.loads((c.ROOT / "tooling/scripts/sing-box/candidates/v1.15.0-beta.6.json").read_text())
         path = self.root / "candidate.json"
         path.write_text(json.dumps(candidate))
         args = SimpleNamespace(source=self.root / "source", go=Path("/trusted/go"),
@@ -244,24 +244,24 @@ class CertificationTests(unittest.TestCase):
                 patch.object(c, "command", side_effect=fake_command):
             result = c.build(args)
         manifest = json.loads((args.output / "manifest.json").read_text())
-        self.assertEqual(manifest["scope"], "v1.15.0-alpha.13-offline-not-installable")
-        self.assertEqual(manifest["contract_commit"], "824dbcfb4dd0a95921840b1737b950cde590241e")
-        self.assertEqual(manifest["source"]["commit"], "824dbcfb4dd0a95921840b1737b950cde590241e")
+        self.assertEqual(manifest["scope"], "v1.15.0-beta.6-offline-not-installable")
+        self.assertEqual(manifest["contract_commit"], "ad93cbc1c4088f025dcc57842f66e76cb8c29085")
+        self.assertEqual(manifest["source"]["commit"], "ad93cbc1c4088f025dcc57842f66e76cb8c29085")
         self.assertNotEqual(manifest["candidate_sha256"], c.CANDIDATE_SHA)
         self.assertEqual(result["manifest_sha256"], hashlib.sha256((args.output / "manifest.json").read_bytes()).hexdigest())
         frozen = json.loads((c.M0 / "candidate.json").read_bytes())
         self.assertEqual(frozen["source"]["commit"], "93fff5954390367dd456cad3cbd79be54f8b941f")
         expected = {
-            "linux-amd64-v2": "e2220c166373f5d2733d4dba4a84331e8626847d7edda393ba7b2d72c1616fe6",
-            "darwin-arm64": "647fb45b72a32b1cd324665010baf5141dedb347b4dedc66e61fce73e5076dce",
-            "windows-amd64-v2": "fe5037d8f113c94597df4e2c5b76aac797838e7f24f65655003f9d38d52509a1",
+            "linux-amd64-v2": "7417b35feed58474d3bfdb4540deb8e6534541e2d9156890c02d7368f272b20c",
+            "darwin-arm64": "365e9c4fd5109d8fa95fa064ed9492379ccc37bc2150cc75a7cbf92e5e9ad955",
+            "windows-amd64-v2": "a484ebee4dd0835ad6fab1b987f686774667a9532adf4ab586f07561be920125",
         }
         for name, binary in expected.items():
-            manifest = json.loads((c.ROOT / "tooling/scripts/sing-box/manifests/alpha13" / f"{name}.json").read_text())
-            self.assertEqual(manifest["source"]["commit"], "824dbcfb4dd0a95921840b1737b950cde590241e")
+            manifest = json.loads((c.ROOT / "tooling/scripts/sing-box/manifests/beta6" / f"{name}.json").read_text())
+            self.assertEqual(manifest["source"]["commit"], "ad93cbc1c4088f025dcc57842f66e76cb8c29085")
             self.assertEqual(manifest["binary_sha256"], binary)
             self.assertEqual(manifest["build"]["go_version"], "go1.27.1")
-            self.assertEqual(manifest["scope"], "v1.15.0-alpha.13-offline-not-installable")
+            self.assertEqual(manifest["scope"], "v1.15.0-beta.6-offline-not-installable")
 
 
 if __name__ == "__main__":

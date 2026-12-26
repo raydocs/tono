@@ -70,9 +70,9 @@ if (-not (Test-Path -LiteralPath $singBoxPath -PathType Leaf)) {
     throw "Pinned sing-box sidecar is missing: $singBoxPath"
 }
 $singBoxSha256 = (Get-FileHash -LiteralPath $singBoxPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$expectedSingBox = '4af4031d19e32f01f3c252dfab0bcfedc8bf650dbd8350fb44fb70d77233bea7'
+$expectedSingBox = 'a484ebee4dd0835ad6fab1b987f686774667a9532adf4ab586f07561be920125'
 if ($singBoxSha256 -ne $expectedSingBox) {
-    throw "sing-box sidecar $singBoxSha256 is not the pinned alpha.12 digest $expectedSingBox"
+    throw "sing-box sidecar $singBoxSha256 is not the pinned beta.6 digest $expectedSingBox"
 }
 $env:TONO_SING_BOX_SHA256 = $singBoxSha256
 Set-Content -LiteralPath (Join-Path $resourceRoot 'sing-box-sha256.txt') -Value $singBoxSha256 -Encoding ascii

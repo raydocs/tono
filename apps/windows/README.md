@@ -4,7 +4,7 @@ Native Windows client for **Tono** — authenticated accounts, cloud-managed
 VLESS Reality exits, and a fail-closed kill switch.
 
 Tono for Windows is Tono's own client: React + Tauri UI, a Rust product
-layer, and a LocalSystem service that owns WFP, DNS, and Mihomo. Production
+layer, and a LocalSystem service that owns WFP, DNS, and sing-box. Production
 binaries, pipes, and core image names are Tono (`Tono.exe`, `TonoService`,
 `tono-core.exe`). Leftover Clash Verge process and token names are read only
 to clean up an upgrade; they are not shipped as the product identity.
@@ -113,11 +113,11 @@ Standard user session
 ┌──────────────────────▼─────────────────────────────────┐
 │ TonoService.exe (LocalSystem, from service fork)       │
 │ durable intent · WFP kill switch · DNS snapshot/restore│
-│ Mihomo supervision · power/network events · recovery   │
+│ core supervision · power/network events · recovery   │
 └────────────┬──────────────────────────────┬────────────┘
              │                              │
      ┌───────▼────────┐            ┌────────▼─────────┐
-     │ mihomo.exe     │            │ Windows Filtering │
+     │ sing-box.exe   │            │ Windows Filtering │
      │ WinTUN (fixed  │            │ Platform (BFE)    │
      │ device name)   │            │ single sublayer,  │
      └────────────────┘            │ weighted rules    │

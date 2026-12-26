@@ -38,7 +38,7 @@ use tono_service_protocol::{
     KillSwitchLockRequest, KillSwitchStatus, KillSwitchStatusMode, MacosProxyConfig, OwnerCredentials,
     OwnerSessionProof, ProxyApplyOutcome, RenewDirectRuntimeReloadRequest, ReplaceDirectEndpointsRequest,
     ReplaceProxyEndpointsRequest, ReplaceSingBoxRuntimeRequest, SignedTrafficPolicy, CommitSingBoxDirectRequest,
-    RuntimeBundle, ServiceStatusSnapshot, StageRuntimeOutcome, StartClashRequest, StopClashOptions, WriterConfig,
+    RuntimeBundle, ServiceStatusSnapshot, StartClashRequest, StopClashOptions, WriterConfig,
 };
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -95,17 +95,6 @@ pub(crate) fn active_service_session() -> Result<OwnerSessionProof> {
         .as_ref()
         .map(|session| session.proof.clone())
         .context("service owner session is not active")
-}
-
-/// Capture the exact owner session that will own every operation in the rev-10 reload bracket.
-/// Callers retain this proof rather than consulting the mutable global again after a node switch.
-pub(crate) fn active_direct_runtime_reload_session() -> Result<OwnerSessionProof> {
-    let sessions = ACTIVE_SERVICE_SESSION.lock();
-    let session = sessions.as_ref().context("service owner session is not active")?;
-    if !session.supports_direct_runtime_reload {
-        bail!("active Tono Service session does not support fail-closed DIRECT runtime reload");
-    }
-    Ok(session.proof.clone())
 }
 
 fn active_service_supports_macos_kill_switch() -> bool {
@@ -233,40 +222,6 @@ impl ServiceStatus {
 }
 
 
-
-/// Stage the exact in-memory Tono runtime for a rev-10 DIRECT hot reload. Unlike the generic
-/// configuration path, this function never interprets `RestartRequired` as permission to replace
-/// the Core. The connection transaction owns that fail-closed decision.
-pub(crate) async fn tono_stage_runtime_for_direct_reload(
-    session: &OwnerSessionProof,
-    runtime: &RuntimeBundle,
-) -> Result<StageRuntimeOutcome> {
-    let credentials = current_owner_credentials()?;
-    let mut last_ambiguous = None;
-    for attempt in 1..=DIRECT_MUTATION_ATTEMPTS {
-        match tono_service_protocol::stage_runtime(&credentials, session, runtime).await {
-            Ok(response) => {
-                if response.code > 0 {
-                    bail!(response.message);
-                }
-                if let Some(outcome) = response.data {
-                    return Ok(outcome);
-                }
-                last_ambiguous = Some("Tono Service omitted the runtime staging result".to_owned());
-            }
-            Err(error) => {
-                last_ambiguous = Some(format!("无法连接到Tono Service: {error:#}"));
-            }
-        }
-        if attempt < DIRECT_MUTATION_ATTEMPTS {
-            tokio::time::sleep(DIRECT_MUTATION_RETRY_DELAY).await;
-        }
-    }
-    bail!(
-        "DIRECT runtime staging remained ambiguous after replay: {}",
-        last_ambiguous.unwrap_or_else(|| "no response".to_owned())
-    )
-}
 
 async fn capture_generation_before<F, Fut, T>(generation: &AtomicU64, operation: F) -> (u64, T)
 where

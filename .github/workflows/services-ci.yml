@@ -273,6 +273,15 @@ jobs:
       - name: Hysteria2 node control fixtures
         run: python3 tooling/scripts/tests/test_manage_tono_hy2_node.py
 
+      - name: Exit Xray upgrade and rollback
+        run: python3 tooling/scripts/tests/test_upgrade_tono_xray.py
+
+      - name: Exit security patch and rollback
+        run: python3 tooling/scripts/tests/test_patch_tono_node_security.py
+
+      - name: Exit rollout from the managing machine
+        run: python3 tooling/scripts/tests/test_node_rollout.py
+
       - name: Node self-registration agent
         # Reports only running Tono services and never sends its token anywhere
         # but a bare HTTPS origin.
@@ -304,6 +313,9 @@ jobs:
 
       - name: Node-home Xray capabilities probe
         run: python3 -m unittest discover -s tooling/ops/node-home -p 'test_*.py'
+
+      - name: Xray compatibility list covers every shipped core
+        run: python3 tooling/ops/xray-compat/test_shipped_cores.py
 
   ops-contract:
     needs: release-duplicate

@@ -1,0 +1,30 @@
+# Its own workspace and toolchain, like Segue's NSH app. No installer, updater
+# or CI gate of the released app reads anything here.
+[workspace]
+members = ["release", "core", "helper", "app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "LicenseRef-Tono-Proprietary"
+publish = false
+
+[workspace.dependencies]
+# raydocs/segue-app branch claude/project-thread-gt96jz, the same commit
+# tono-segue-core pins. Move both to a main commit once that merges.
+segue-app-core = { git = "https://github.com/raydocs/segue-app", rev = "7245d38d137a1415189ea08d0dc1245cc5a9d4dc" }
+segue-client = { git = "https://github.com/raydocs/segue-app", rev = "7245d38d137a1415189ea08d0dc1245cc5a9d4dc" }
+segue-helper = { git = "https://github.com/raydocs/segue-app", rev = "7245d38d137a1415189ea08d0dc1245cc5a9d4dc" }
+segue-service = { git = "https://github.com/raydocs/segue-app", rev = "7245d38d137a1415189ea08d0dc1245cc5a9d4dc" }
+serde_json = "1"
+tono-core = { path = "../windows/crates/tono-core" }
+tono-lite-core = { path = "core" }
+tono-lite-release = { path = "release" }
+tono-segue-core = { path = "../windows/crates/tono-segue-core" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "z"
+strip = true

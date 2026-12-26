@@ -1,0 +1,48 @@
+{
+  "contract_version": 1,
+  "profile": "reality-tcp-no-special-routing-v1",
+  "manifest_scope": "v1.15.0-beta.6-offline-not-installable",
+  "contract_commit": "ad93cbc1c4088f025dcc57842f66e76cb8c29085",
+  "engine": "sing-box",
+  "source": {
+    "repository": "https://github.com/SagerNet/sing-box",
+    "tag": "v1.15.0-beta.6",
+    "commit": "ad93cbc1c4088f025dcc57842f66e76cb8c29085",
+    "go_mod_sha256": "06481964b99ef79376afcbb294515f5e68748b255493a09cb345cc0a7e40c31a",
+    "go_sum_sha256": "4f4d89851ee5fd58486ae1a76fd023b5f00385f14ee73e5bbcfd6df5de4ae57b",
+    "sing_tun": "v0.9.7-0.20261222125858-302c4921e72c",
+    "patches": []
+  },
+  "build": {
+    "go_version": "go1.27.1",
+    "gotoolchain": "local",
+    "cgo_enabled": "0",
+    "tags": ["with_gvisor", "with_quic", "with_utls", "with_clash_api"],
+    "args": ["-mod=readonly", "-trimpath"],
+    "ldflags": "-X github.com/sagernet/sing-box/constant.Version=1.15.0-beta.6-tono-b6.1 -w -s -buildid=",
+    "entrypoint": "./cmd/sing-box",
+    "targets": [
+      {"goos": "linux", "goarch": "amd64", "goamd64": "v2", "purpose": "offline validation only"},
+      {"goos": "darwin", "goarch": "arm64", "purpose": "unsigned candidate input; native qualification required"},
+      {"goos": "windows", "goarch": "amd64", "goamd64": "v2", "purpose": "unsigned candidate input; native qualification required"}
+    ]
+  },
+  "runtime": {
+    "stack": "go",
+    "emit_stack_field": false,
+    "tun_address": "198.18.0.1/30",
+    "virtual_dns_address": "198.18.0.2",
+    "fake_ipv4_range": "198.19.0.0/16",
+    "fake_ipv4_note": "Frozen M0 reference shape that check parses. The Windows sing-box product template is a separate file and is not this field.",
+    "dns_listen": "127.0.0.1:53",
+    "dns_mode": "disabled",
+    "auto_route": true,
+    "strict_route": false,
+    "mtu": 1500,
+    "multi_queue": false,
+    "proxy_mux": false,
+    "persistent_cache": false,
+    "ipv6": false
+  },
+  "toolchain_note": "Tag v1.15.0-beta.6 is commit ad93cbc1c4088f025dcc57842f66e76cb8c29085. Go 1.27.1 matches the macOS prepare script. with_gvisor remains in the tag list so the build identity stays explicit; beta.6 documents that tag as the deprecated gVisor/mixed stack and the product template does not emit stack."
+}

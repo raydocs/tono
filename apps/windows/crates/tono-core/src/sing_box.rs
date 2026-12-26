@@ -31,17 +31,15 @@ use std::{collections::BTreeSet, fmt, net::SocketAddrV4};
 use thiserror::Error;
 
 mod clash_rules;
-mod flag;
 mod runtime;
 mod select;
 pub use clash_rules::{ClashRuleProof, expected_clash_api_rules};
-pub use flag::{PreferredCore, controller_delay_allowed, enabled_for, preferred_core};
 pub use runtime::{
     DialEndpoint, OwnedSingBoxRuntime, RuntimeInput, Transport, build_ai_home_runtime,
     build_runtime, build_three_tier_runtime,
 };
 pub use select::{
-    CoreChoice, CoreSelection, SingBoxBinaryProof, prove_sing_box_binary, resolve,
+    CoreAdmission, SingBoxBinaryProof, admit_core, prove_sing_box_binary,
     sing_box_pin_from_env_or_file,
 };
 
