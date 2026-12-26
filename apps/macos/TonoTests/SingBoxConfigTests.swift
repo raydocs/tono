@@ -355,6 +355,13 @@ final class SingBoxConfigTests: XCTestCase {
             "enabled": true, "server_name": "exit.example.com", "certificate_public_key_sha256": [spki],
         ] as NSDictionary)
         XCTAssertEqual(outbound["keep_alive_period"] as? String, "5s")
+        // A NAT may forget an idle Reality connection well before sing-box's own 5 minutes.
+        let reality = outbounds.filter { $0["type"] as? String == "vless" }
+        XCTAssertFalse(reality.isEmpty)
+        for exit in reality {
+            XCTAssertEqual(exit["tcp_keep_alive"] as? String, "45s")
+            XCTAssertEqual(exit["tcp_keep_alive_interval"] as? String, "45s")
+        }
         XCTAssertNil(outbound["idle_timeout"])
         XCTAssertNil(outbound["disable_chrome_parrot"])
         XCTAssertNil(outbound["down_mbps"])

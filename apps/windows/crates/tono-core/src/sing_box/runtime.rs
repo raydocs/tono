@@ -144,6 +144,11 @@ fn endpoint(node: &ValidatedNode) -> DialEndpoint {
     }
 }
 
+/// How long a Reality connection may stay silent before the core probes it. sing-box waits 5
+/// minutes and Xray's listener never probes, so a NAT that forgets idle flows sooner drops the
+/// connection and neither end learns of it. 45 s is also what Chrome uses.
+const EXIT_TCP_KEEP_ALIVE: &str = "45s";
+
 /// Compile only owner-admitted complete requirements. This is not a trust or
 /// lifecycle API. A returned config must still pass fixed-core check and native
 /// protected-start verification. No fallback, reload or HTTP operations occur.
@@ -262,7 +267,8 @@ pub fn build_runtime(input: RuntimeInput<'_>) -> Result<OwnedSingBoxRuntime, Sin
                 let mut value = json!({"type":"vless", "tag":node.name, "server":node.server, "server_port":node.port,
                     "uuid":node.uuid, "tls":{"enabled":true,"server_name":node.servername,
                     "utls":{"enabled":true,"fingerprint":"chrome"},
-                    "reality":{"enabled":true,"public_key":node.reality_public_key,"short_id":node.reality_short_id}}});
+                    "reality":{"enabled":true,"public_key":node.reality_public_key,"short_id":node.reality_short_id}},
+                    "tcp_keep_alive":EXIT_TCP_KEEP_ALIVE, "tcp_keep_alive_interval":EXIT_TCP_KEEP_ALIVE});
                 if let Some(flow) = &node.flow {
                     value["flow"] = json!(flow);
                 }
@@ -849,6 +855,22 @@ mod tests {
         assert_eq!(value["outbounds"][0]["tls"]["utls"]["fingerprint"], "chrome");
         assert_eq!(value["outbounds"][0]["tls"]["reality"]["enabled"], true);
         assert!(value["outbounds"][0]["tls"].get("insecure").is_none());
+    }
+
+    /// A NAT may forget an idle flow well before sing-box's own 5 minutes.
+    #[test]
+    fn every_reality_exit_probes_an_idle_connection_within_a_minute() {
+        let nodes = nodes();
+        let routing = CatalogRouting::default();
+        let runtime = build_runtime(input(&nodes, &routing)).unwrap();
+        let value: Value = serde_json::from_str(runtime.runtime_json()).unwrap();
+        let exits: Vec<_> = value["outbounds"].as_array().unwrap().iter()
+            .filter(|outbound| outbound["type"] == "vless").collect();
+        assert_eq!(exits.len(), 2);
+        for exit in exits {
+            assert_eq!(exit["tcp_keep_alive"], "45s");
+            assert_eq!(exit["tcp_keep_alive_interval"], "45s");
+        }
     }
 
     #[test]
