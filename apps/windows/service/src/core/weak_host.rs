@@ -204,6 +204,9 @@ mod native {
     }
 }
 
+#[cfg(all(test, windows, not(feature = "test")))]
+mod real_core_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
