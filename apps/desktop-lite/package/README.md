@@ -44,6 +44,5 @@ Windows 在“已安装的应用”里卸载；macOS 双击 `/Applications/Tono 
 
 ## 下载
 
-仓库是公开的，所以 CI 上传的安装包用 `download.pem` 加密，只有持有对应私钥的人能打开：
-`openssl cms -decrypt -binary -inform DER -inkey key.pem -in 文件.enc -out 文件`。
-私钥丢了就重新生成一对，替换 `download.pem`。
+CI 把安装包作为当次运行的附件上传，不加密，保留 7 天，登录 GitHub 就能下载。仓库是公开的，
+所以 `bench/contents.py` 会先检查包里没有私钥和令牌，并列出其中的邮箱和公网地址供人核对。
