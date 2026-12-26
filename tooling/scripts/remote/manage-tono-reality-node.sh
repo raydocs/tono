@@ -234,6 +234,9 @@ Wants=network-online.target
 Type=simple
 User=$SERVICE_USER
 Group=$SERVICE_USER
+# Go listens with MPTCP by default, the demonstrated path for CVE-2026-98432.
+# Xray turns it off itself from v26.10.31; the pinned version does not.
+Environment=GODEBUG=multipathtcp=0
 ExecStart=$INSTALL_ROOT/current/xray run -config $INSTALL_ROOT/current/config.json
 Restart=on-failure
 RestartSec=2s

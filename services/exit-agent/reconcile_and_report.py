@@ -96,6 +96,18 @@ MAX_HOME_OUTAGE_LEASE_SECONDS = 300
 ROSTER_CACHE_VERSION = 2
 HY2_AUTH_ALLOWLIST = Path("/opt/tono-hy2/auth-allow.sha256")
 HY2_ROSTER_MARKER = "# tono-exit-agent roster v1"
+# Written by `manage-tono-hy2-node.sh set-traffic-stats on`, beside the allowlist.
+HY2_STATS_FILE = "stats-api.json"
+HY2_SERVICE = "tono-hy2.service"
+# The auth checker names a session by this many characters of the allowlist hash.
+HY2_ID_LENGTH = 12
+HY2_KICK_PASSES = 10
+# Present only where Xray itself serves hy2 (exit_metering_config.with_hysteria);
+# it then replaces the separate service, its allowlist, its stats API and kicks.
+HY2_INBOUND_TAG = "tono-hy2"
+# Users at this policy level have no traffic counters. hy2 accounts stay there
+# until the owner agrees that hy2 traffic may consume customer quotas.
+HY2_UNCOUNTED_LEVEL = 1
 # Label written by enable-tono-exit-metering.sh for the credential every
 # current client still holds. Removing it would drop the fleet.
 LEGACY_CLIENT_EMAIL = "shared-legacy"
@@ -112,8 +124,25 @@ HOME_BLACKHOLE_TAG = "home-blackhole"
 API_RULE_TAG = "tono-api-rule"
 HOME_PRIVATE_CIDRS_RULE_TAG = "tono-home-private-cidrs"
 HOME_CATCHALL_RULE_TAG = "tono-home-catchall"
+# Same rules as exit_metering_config.py. `adrules` replaces the whole table, so
+# leaving them out here would drop them from the live node.
+LOCAL_PORT_GUARD_RULE_TAG = "tono-local-port-guard"
+LOCAL_CIDR_GUARD_RULE_TAG = "tono-local-cidr-guard"
+LOCAL_GUARD_PORT = 10085
+LOCAL_GUARD_CIDRS: tuple[str, ...] = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
 ROUTING_SERVICE = "RoutingService"
-VERIFIED_NODE_HOME_XRAY_VERSIONS = frozenset({"26.3.27", "26.11.9"})
+VERIFIED_NODE_HOME_XRAY_VERSIONS = frozenset({"26.3.27", "26.11.9", "26.12.22"})
 NODE_HOME_METERING_PROTOCOL_VERSION = 3
 MAX_DRAINED_GENERATIONS_PER_ACK = 200
 HOME_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -463,22 +492,26 @@ def add_inbound_user(
             "api", command, f"--server={address}",
             f"--tag={tag}", f"--email={label}", f"--uuid={client_uuid}",
         ])
-    snippet = {
-        "inbounds": [{
-            "tag": tag,
-            "protocol": "vless",
-            "listen": "127.0.0.1",
-            "port": 1,
-            "settings": {
-                "decryption": "none",
-                "clients": [{
-                    "email": label,
-                    "id": client_uuid,
-                    "flow": "xtls-rprx-vision",
-                }],
-            },
-        }],
-    }
+    return _add_with_snippet(binary, address, {
+        "tag": tag,
+        "protocol": "vless",
+        "listen": "127.0.0.1",
+        "port": 1,
+        "settings": {
+            "decryption": "none",
+            "clients": [{
+                "email": label,
+                "id": client_uuid,
+                "flow": "xtls-rprx-vision",
+            }],
+        },
+    })
+
+
+def _add_with_snippet(
+    binary: Path, address: str, inbound: dict[str, Any],
+) -> subprocess.CompletedProcess[str]:
+    snippet = {"inbounds": [inbound]}
     fd, path = tempfile.mkstemp(prefix="tono-adu-", suffix=".json")
     try:
         with os.fdopen(fd, "w") as handle:
@@ -1063,15 +1096,13 @@ def ensure_home_outbound(
         "outbounds": [{
             "tag": tag,
             "protocol": "socks",
+            # Flat form: Xray 26.12.22 rejects the nested `servers` list, and
+            # 26.3.27 already accepts this one.
             "settings": {
-                "servers": [{
-                    "address": outbound["host"],
-                    "port": outbound["port"],
-                    "users": [{
-                        "user": outbound["username"],
-                        "pass": outbound["password"],
-                    }],
-                }],
+                "address": outbound["host"],
+                "port": outbound["port"],
+                "user": outbound["username"],
+                "pass": outbound["password"],
             },
         }],
     }
@@ -1135,6 +1166,18 @@ def build_node_home_rules(outbound_to_users: dict[str, list[str]]) -> list[dict[
         "type": "field",
         "ruleTag": HOME_CATCHALL_RULE_TAG,
         "user": ["regexp:^h:"],
+        "outboundTag": HOME_BLACKHOLE_TAG,
+    })
+    rules.append({
+        "type": "field",
+        "ruleTag": LOCAL_PORT_GUARD_RULE_TAG,
+        "port": str(LOCAL_GUARD_PORT),
+        "outboundTag": HOME_BLACKHOLE_TAG,
+    })
+    rules.append({
+        "type": "field",
+        "ruleTag": LOCAL_CIDR_GUARD_RULE_TAG,
+        "ip": list(LOCAL_GUARD_CIDRS),
         "outboundTag": HOME_BLACKHOLE_TAG,
     })
     return rules
@@ -2045,7 +2088,14 @@ def read_counters(binary: Path, command: str, address: str) -> dict[str, int]:
 
 def installed_clients(binary: Path, commands: dict[str, str], address: str,
                       tag: str) -> set[str] | None:
-    """The labels the inbound holds, or None when this xray cannot be asked.
+    """The labels the inbound holds, or None when this xray cannot be asked."""
+    levels = installed_client_levels(binary, commands, address, tag)
+    return None if levels is None else set(levels)
+
+
+def installed_client_levels(binary: Path, commands: dict[str, str], address: str,
+                            tag: str) -> dict[str, int] | None:
+    """Label to policy level for every client of the inbound, None when unknown.
 
     Counters cannot stand in for this. A counter is created on first connect and
     outlives the client it belonged to, so it lists accounts that are long gone
@@ -2072,7 +2122,7 @@ def installed_clients(binary: Path, commands: dict[str, str], address: str,
         entries = payload.get("user", [])
     if not isinstance(entries, list):
         return None
-    labels: set[str] = set()
+    labels: dict[str, int] = {}
     for entry in entries:
         # A shape this cannot read is unknown, not empty: an unknown listing
         # removes nothing, an empty one would remove everything.
@@ -2081,7 +2131,9 @@ def installed_clients(binary: Path, commands: dict[str, str], address: str,
         label = entry.get("email")
         if not isinstance(label, str) or not label:
             return None
-        labels.add(label)
+        # Protobuf JSON leaves a zero level out.
+        level = entry.get("level", 0)
+        labels[label] = level if type(level) is int else 0
     return labels
 
 
@@ -2916,6 +2968,267 @@ def sync_hy2_roster(roster: list[dict[str, str]]) -> bool:
 
 
 
+def hy2_switch(name: str) -> bool:
+    """An opt-in feature of the separate hysteria service: on only when set to 1,
+    and only where that service is what serves hy2."""
+    return (os.environ.get(name, "") == "1" and HY2_AUTH_ALLOWLIST.parent.is_dir()
+            and not xray_serves_hy2())
+
+
+def xray_serves_hy2() -> bool:
+    """Whether this node's Xray configuration carries the hy2 inbound."""
+    try:
+        config = json.loads(xray_config_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as error:
+        raise Refusal(f"cannot tell what serves hy2: {error}") from error
+    inbounds = config.get("inbounds") if isinstance(config, dict) else None
+    return any(
+        isinstance(inbound, dict) and inbound.get("tag") == HY2_INBOUND_TAG
+        for inbound in (inbounds if isinstance(inbounds, list) else [])
+    )
+
+
+def reconcile_xray_hy2(binary: Path, commands: dict[str, str], address: str,
+                       roster: list[dict[str, str]]) -> None:
+    """Make Xray's hy2 inbound hold exactly the roster's cloud accounts.
+
+    Removing an account there ends its open streams. The labels are the VLESS
+    ones, so with TONO_HY2_METERING=1 Xray adds hy2 bytes to the same counters.
+    Otherwise the accounts sit at a level without counters.
+
+    An installed account is never removed and added again, not even to change its
+    level. v26.12.22 leaves the client's QUIC connection open but dead after a
+    removal, and adding the account back does not revive it: the client stays
+    offline until it reconnects. A changed switch therefore waits for the next
+    Xray restart, which empties the inbound.
+    """
+    if not xray_serves_hy2():
+        return
+    level = 0 if os.environ.get("TONO_HY2_METERING", "") == "1" else HY2_UNCOUNTED_LEVEL
+    if commands["add_user"] != "adu" or commands["remove_user"] != "rmu":
+        raise Refusal("this xray cannot manage hy2 accounts")
+    wanted = {
+        client_label(entry["userId"], entry.get("deviceId"), entry["clientUUID"]): entry["clientUUID"]
+        for entry in roster
+    }
+    installed = installed_client_levels(binary, commands, address, HY2_INBOUND_TAG)
+    if installed is None:
+        raise Refusal("the hy2 inbound's accounts could not be listed")
+    failures: list[str] = []
+    if any(installed.get(label, level) != level for label in wanted):
+        print("TONO_HY2_METERING changed; it applies to hy2 after the next Xray restart")
+    for label in sorted(installed):
+        if not is_managed_label(label) or label in wanted:
+            continue
+        try:
+            result = remove_inbound_user(binary, "rmu", address, HY2_INBOUND_TAG, label)
+            removed = removal_succeeded(result, label)
+        except (OSError, subprocess.TimeoutExpired):
+            removed = False
+        if removed:
+            installed.pop(label)
+        else:
+            failures.append(f"removing {label} from hy2 failed")
+    for label, client_uuid in sorted(wanted.items()):
+        if label in installed:
+            continue
+        if not _one_line(label):
+            failures.append("refused a non-printable hy2 label")
+            continue
+        try:
+            result = _add_with_snippet(binary, address, {
+                "tag": HY2_INBOUND_TAG,
+                "protocol": "hysteria",
+                "listen": "127.0.0.1",
+                "port": 1,
+                "settings": {"version": 2, "clients": [
+                    {"auth": client_uuid, "email": label, "level": level},
+                ]},
+            })
+        except (OSError, subprocess.TimeoutExpired) as error:
+            failures.append(f"adding {label} to hy2 failed: {type(error).__name__}")
+            break
+        if addition_outcome(result, label) == "failed":
+            failures.append(f"adding {label} to hy2 failed: {api_error(result)}")
+    if failures:
+        raise Refusal("; ".join(failures))
+
+
+def hy2_session_id(client_uuid: str) -> str:
+    return hashlib.sha256(client_uuid.encode()).hexdigest()[:HY2_ID_LENGTH]
+
+
+def hy2_stats(path: str, body: Any = None) -> dict[str, Any]:
+    """One request to the hysteria process' own loopback statistics API."""
+    settings_path = HY2_AUTH_ALLOWLIST.parent / HY2_STATS_FILE
+    try:
+        info = settings_path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077):
+            raise Refusal("hy2 stats settings are not a private service-owned file")
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        port, secret = settings["port"], settings["secret"]
+        if type(port) is not int or not 0 < port < 65536 or not isinstance(secret, str) or not secret:
+            raise ValueError("invalid port or secret")
+    except FileNotFoundError as error:
+        raise Refusal("hy2 traffic stats are not enabled on this node") from error
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refusal(f"hy2 stats settings are unusable: {error}") from error
+    # http.client ignores proxy settings, so the secret never leaves the node.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET" if body is None else "POST", path,
+                           body=None if body is None else json.dumps(body),
+                           headers={"Authorization": secret})
+        response = connection.getresponse()
+        payload = response.read(MAX_ROSTER_BYTES + 1)
+        if response.status != 200:
+            raise Refusal(f"hy2 stats API answered {response.status} for {path}")
+        if len(payload) > MAX_ROSTER_BYTES:
+            raise Refusal("hy2 stats response is too large")
+        document = {} if body is not None else json.loads(payload)
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        raise Refusal(f"hy2 stats API failed for {path}: {error}") from error
+    finally:
+        connection.close()
+    if not isinstance(document, dict):
+        raise Refusal(f"hy2 stats API returned an unexpected document for {path}")
+    return document
+
+
+def kick_revoked_hy2() -> int:
+    """Cut hy2 sessions whose credential is no longer in the published allowlist.
+
+    The allowlist only decides new connections. Call this after publishing it, so
+    a cut client cannot come back. Hysteria ends one connection per kick, when it
+    next carries traffic, hence the passes. A session that is idle stays armed
+    and is cut by its first byte, so it is not a failure.
+    """
+    if not hy2_switch("TONO_HY2_KICK_REVOKED"):
+        return 0
+    try:
+        lines = HY2_AUTH_ALLOWLIST.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise Refusal(f"hy2 allowlist could not be read back: {error}") from error
+    if not lines or lines[0] != HY2_ROSTER_MARKER:
+        raise Refusal("hy2 allowlist is not owned by this agent; no session was cut")
+    allowed = {line[:HY2_ID_LENGTH] for line in lines[1:]}
+    kicked: set[str] = set()
+    for attempt in range(HY2_KICK_PASSES):
+        revoked = sorted(set(hy2_stats("/online")) - allowed)
+        if not revoked:
+            break
+        hy2_stats("/kick", revoked)
+        kicked.update(revoked)
+        if attempt + 1 < HY2_KICK_PASSES:
+            time.sleep(0.2)
+    if kicked:
+        print(f"hy2: cut {len(kicked)} revoked identity(ies)")
+    return len(kicked)
+
+
+def hy2_start_marker() -> str | None:
+    """Changes when the hysteria process restarts, which resets its counters."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "show", HY2_SERVICE, "-p", "MainPID",
+             "-p", "ExecMainStartTimestampMonotonic"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    pid, started = values.get("MainPID", "0"), values.get("ExecMainStartTimestampMonotonic", "0")
+    if result.returncode != 0 or not boot_id or "0" in (pid, started):
+        return None
+    return f"{boot_id}:{pid}:{started}"
+
+
+def fold_hy2_usage(state: dict, roster: list[dict] | None) -> None:
+    """Add hy2 bytes since the last reading to the same labels Xray counts under.
+
+    Only `state` changes; whichever path saves it saves the totals and this
+    baseline together, so a reading is counted once or not at all. The first
+    reading after the switch is turned on is a baseline: traffic from before is
+    never billed. Hysteria restarts independently of Xray, so it has its own
+    marker, and a counter that shrank or vanished also means a restart.
+    """
+    if not hy2_switch("TONO_HY2_METERING"):
+        # A baseline kept while off would bill the gap when switched on again.
+        state.pop("hy2Usage", None)
+        return
+    marker = hy2_start_marker()
+    reading: dict[str, int] = {}
+    for session, entry in hy2_stats("/traffic").items():
+        amounts = [entry.get("tx"), entry.get("rx")] if isinstance(entry, dict) else [None]
+        if any(type(amount) is not int or amount < 0 for amount in amounts):
+            raise Refusal("hy2 stats API returned an invalid traffic counter")
+        reading[session] = sum(amounts)
+    if hy2_start_marker() != marker:
+        raise Refusal("hysteria restarted while its counters were read")
+
+    previous = state.get("hy2Usage")
+    if previous is not None and not (
+        isinstance(previous, dict)
+        and isinstance(previous.get("baseline"), dict)
+        and isinstance(previous.get("labels"), dict)
+        and all(type(value) is int for value in previous["baseline"].values())
+        and all(isinstance(value, str) for value in previous["labels"].values())
+    ):
+        raise Refusal("state file is corrupt: hy2Usage")
+    # A removed credential still owns the bytes it moved before it was cut.
+    current = {
+        hy2_session_id(entry["clientUUID"]): client_label(
+            entry["userId"], entry.get("deviceId"), entry["clientUUID"])
+        for entry in roster or []
+    }
+    labels = {**(previous["labels"] if previous else {}), **current}
+    if previous is not None:
+        baseline = previous["baseline"]
+        restarted = bool(
+            marker and previous.get("startMarker") and marker != previous["startMarker"]
+        ) or any(reading.get(session, 0) < value for session, value in baseline.items())
+        totals = dict(state["totals"])
+        for session, observed in reading.items():
+            label = labels.get(session)
+            grown = observed - (0 if restarted else baseline.get(session, 0))
+            if label is None or grown == 0:
+                continue
+            total = int(totals.get(label, 0)) + grown
+            if total > MAX_SAFE_INTEGER:
+                raise Refusal(f"lifetime total for {label} exceeds the reportable range")
+            totals[label] = total
+        if not isinstance(state.get("userTotals"), dict):
+            # The reporting step compares against this; computing it after the
+            # fold would treat these bytes as already reported.
+            state["userTotals"] = aggregate_user_totals(state["totals"])
+        state["totals"] = totals
+    state["hy2Usage"] = {
+        "baseline": reading,
+        "labels": {session: label for session, label in labels.items()
+                   if session in reading or session in current},
+        "startMarker": marker,
+    }
+
+
+def note_hy2_usage(state: dict | None, roster: list[dict] | None) -> Refusal | None:
+    """Fold hy2 usage without letting a failure stop revocation or Xray metering.
+
+    Hysteria's counters are cumulative, so a missed reading is caught up by the
+    next one unless hysteria restarts in between.
+    """
+    if state is None:
+        return None
+    try:
+        fold_hy2_usage(state, roster)
+    except Refusal as error:
+        return Refusal(f"hy2 usage not counted: {error}")
+    return None
+
+
 def withdraw_disabled_node(binary: Path, commands: dict[str, str], address: str, tag: str,
                            recorded: set[str] | None,
                            *, state_dir: Path | None = None) -> tuple[int, set[str] | None]:
@@ -2931,11 +3244,16 @@ def withdraw_disabled_node(binary: Path, commands: dict[str, str], address: str,
     failures: list[str] = []
     try:
         sync_hy2_roster([])
+        kick_revoked_hy2()
     except Refusal as error:
         failures.append(str(error))
     except OSError as error:
         # As in a normal round: a hy2 filesystem failure must not skip the Xray withdrawal.
         failures.append(f"hy2 roster not withdrawn: {error}")
+    try:
+        reconcile_xray_hy2(binary, commands, address, [])
+    except Refusal as error:
+        failures.append(str(error))
     listed = installed_clients(binary, commands, address, tag)
     inventory = listed if listed is not None else recorded
     # shared-legacy lives in the static config and is never recorded, so it is
@@ -2994,6 +3312,7 @@ def run_hy2_roster_once() -> None:
         node_id, observed_at, roster, _, _ = fetch_roster(base, token)
     except NodeDisabled as disabled:
         sync_hy2_roster([])
+        kick_revoked_hy2()
         raise Refusal(
             "the control plane reports this exit node disabled; hy2 allowlist emptied"
             + control_plane_said(disabled)
@@ -3002,6 +3321,7 @@ def run_hy2_roster_once() -> None:
         raise Refusal("hy2 roster node identity does not match TONO_SOURCE_ID")
     if not sync_hy2_roster(roster):
         raise Refusal("hy2-only sync requires an installed auth checker")
+    kick_revoked_hy2()
     print(f"hy2 roster applied: observedAt={observed_at}, identities={len(roster)}; no node-wide ACK or usage report")
 
 
@@ -3205,6 +3525,15 @@ def run_outage_round(path: Path, configured: str, binary: Path,
         raise Refusal(
             f"control plane unreachable ({failure}); the state file is unusable: {state_error}"
         ) from failure
+    if roster is not None:
+        try:
+            # An Xray restart during the outage dropped these like the VLESS ones.
+            reconcile_xray_hy2(binary, commands, address, roster)
+        except Refusal as error:
+            print(f"hy2 accounts not restored: {error}", file=sys.stderr)
+    hy2_usage_error = note_hy2_usage(state, roster)
+    if hy2_usage_error is not None:
+        print(hy2_usage_error, file=sys.stderr)
     keep_usage_locally(
         path, state, installed, counters, settled_marker, ledger_missing=ledger_missing,
     )
@@ -3368,6 +3697,9 @@ def run_once(path: Path) -> None:
                 _, _, _, counters, settled_marker = reconcile_and_read_stable(
                     binary, commands, address, tag, None, None,
                 )
+                hy2_usage_error = note_hy2_usage(state, None)
+                if hy2_usage_error is not None:
+                    metering_note = f"; {hy2_usage_error}"
                 keep_usage_locally(
                     path, state, None, counters, settled_marker, ledger_missing=ledger_missing,
                 )
@@ -3454,12 +3786,18 @@ def run_once(path: Path) -> None:
     hy2_error: Refusal | None = None
     try:
         sync_hy2_roster(roster)
+        kick_revoked_hy2()
     except Refusal as error:
         hy2_error = error
     except OSError as error:
         # A filesystem failure (lstat, unlink of the temporary allowlist) is a hy2 failure
         # too; it must not skip the Xray revocation and counter read below.
         hy2_error = Refusal(f"hy2 roster not published: {error}")
+    try:
+        reconcile_xray_hy2(binary, commands, address, roster)
+    except Refusal as error:
+        hy2_error = Refusal(f"{hy2_error}; {error}") if hy2_error else error
+    hy2_usage_error = note_hy2_usage(state, roster)
     active_home_gens: list[dict[str, str]] = list(previous_home_gens or [])
     drained_now: list[dict[str, str]] = []
     try:
@@ -3769,12 +4107,12 @@ def run_once(path: Path) -> None:
     # The metering ACK is readiness evidence for the whole node, so a round
     # whose reconciliation was incomplete reports usage but never sends it.
     if not state["pendingReports"]:
-        if ack_ok:
+        if ack_ok and hy2_usage_error is None:
             acknowledge_metering(base, token, observed_at)
         print("no new usage to report")
     else:
         delivered, dropped = deliver_queue(base, token, path, state)
-        if ack_ok:
+        if ack_ok and hy2_usage_error is None:
             acknowledge_metering(base, token, observed_at)
         print(f"reported usage for {delivered} accounts as {source}, dropped {dropped}")
     if reconcile_error is not None:
@@ -3790,6 +4128,8 @@ def run_once(path: Path) -> None:
         raise home_capability_error
     if persist_error is not None:
         raise persist_error
+    if hy2_usage_error is not None:
+        raise hy2_usage_error
 
 
 def _strip_home_from_roster_cache(cache_path: Path) -> None:

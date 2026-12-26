@@ -118,6 +118,14 @@ actually answers — configured-but-unreachable would otherwise surface later as
 agent reporting nothing, which reads identically to an exit with no accounts on
 it.
 
+It also closes the exit's own addresses to customers: their traffic leaves from
+the exit, so without the two `tono-local-*` rules a connected customer can dial
+`127.0.0.1:10085` and use the management API. A node metered before those rules
+existed is changed, and restarted, once more. On a node-home exit deploy the
+current `reconcile_and_report.py` first: it replaces the live rule table, and an
+older copy drops them. Run `disable-node-mptcp.sh --defer-restart` just before
+this script and one restart covers both.
+
 `test_exit_metering_config.py` covers the edit. The two cases worth the most:
 replacing the existing client instead of keeping it disconnects the whole fleet,
 and reporting work to do when there is none spends a restart to discover that.

@@ -78,3 +78,66 @@ nonnegative integer) writes a complete private Clash VLESS Reality Vision fragme
 using `catalogName` and `publicServer`, and a redacted diff with
 `requiresHumanCASConfirmation=true` and `published=false`. Human CAS confirmation and
 publication are deliberately separate and no API or Cloudflare call exists here.
+
+## Changing deployed exits: `node-rollout.py`
+
+Run it from the machine that has the SSH alias `tono-199.30.91.172` (the ops hub).
+It reaches each exit through the hub, changes one exit per command, and every change
+goes back by itself when it fails. Exit 0: done. 1: refused or back as it was.
+2: the exit needs a person now. 3: the connection broke, so run `check`.
+
+### Security patch (Xray version unchanged)
+
+1. `tooling/scripts/node-rollout.py check`: read-only, every exit.
+2. Pick one exit with few customers: `node-rollout.py patch HOST`. Xray restarts once.
+3. Connect with a real client over Reality, and over hy2 and a residential line where
+   the exit has them. Ten minutes later run `check HOST` again: it must still say
+   `patched`, which proves that nothing else rewrites the configuration.
+4. `node-rollout.py kernel HOST`, then `reboot HOST` at a quiet hour. Only the new
+   kernel fixes CVE-2026-98432. `check` says whether the package changelog lists the
+   fix; `NOT CONFIRMED` means look it up at the distribution's tracker.
+5. Watch the exit for a day, then do the others one by one.
+
+To undo: `node-rollout.py undo-patch HOST`. A new kernel is undone by choosing the old
+one in the provider's console.
+
+## Upgrading a deployed exit to Xray v26.12.22
+
+Do this only when no supported customer build still ships a sing-box older than
+1.15.0-beta.5. From v26.9.8 Xray refuses their Reality handshake, so they lose the
+exit completely. `tooling/ops/xray-compat/shipped-cores.txt` lists what customers
+run and `check_compat.py` tests it. Changing a live node needs the owner's go-ahead.
+
+One exit at a time, after its security patch (which also brings the exit agent this
+needs):
+
+1. `node-rollout.py upgrade HOST --clients-ready`. It downloads the official release
+   and checks it against the pinned digest.
+2. Connect with a real client over Reality, and over hy2 and a residential line where
+   the exit has them. Watch the exit for a day before the next one.
+3. To undo: `node-rollout.py undo-upgrade HOST`.
+
+On the exit this runs `remote/upgrade-tono-xray.sh`. `apply` checks the digest, builds the new release beside the old one, tests its
+configuration, runs one last agent round, switches, and waits until Xray listens,
+answers its API and holds its accounts again. If any of that fails it goes back by
+itself (exit 1). Exit 2 means going back failed as well: fix the node by hand at
+once. Reality sessions drop once and reconnect.
+
+When every node is done, set `XRAY_VERSION` and the digests in `provision-tono-node.py`
+and `provision-reality-node.rb` to the ones in `upgrade-tono-xray.sh`.
+
+### Hysteria 2 inside Xray (`--move-hy2`): works, not recommended yet
+
+It replaces `tono-hy2.service`, keeps the certificate clients pin, and enforces
+revocation without `TONO_HY2_KICK_REVOKED`. hy2 bytes stay uncounted unless
+`TONO_HY2_METERING=1`, which needs the owner's consent and applies after the next
+Xray restart. Two reasons to keep the separate service on v26.12.22:
+
+- Removing an account leaves its QUIC connection open but dead, and restoring the
+  account does not revive it. A customer who tops up an exhausted quota stays offline
+  on hy2 until they reconnect. With the separate service the connection is closed and
+  the client reconnects on its own.
+- It costs more CPU per byte and is not faster.
+
+Restarting either hy2 server leaves connected hy2 clients stuck for up to 30 seconds,
+the QUIC idle timeout, because neither tells them that it is going away.
