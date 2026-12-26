@@ -450,9 +450,9 @@ final class AppStateCoreMonitorTests: XCTestCase {
         var state = AppState.CoreMonitorState()
         state.healthCycle = 1
 
-        let first = await app.runCoreMonitorTick(state: &state)
+        let first = await app.runCoreMonitorTick(state: &state, uptime: { 100 })
         XCTAssertEqual(first, .continueMonitoring)
-        let verdict = await app.runCoreMonitorTick(state: &state)
+        let verdict = await app.runCoreMonitorTick(state: &state, uptime: { 130 })
         await app.connectionCoordinator.disconnectSequence?.value
 
         XCTAssertEqual(verdict, .stopMonitoring)
@@ -464,5 +464,70 @@ final class AppStateCoreMonitorTests: XCTestCase {
         )
         XCTAssertEqual(app.selectedExitNode()?.id, chosen.id)
         XCTAssertEqual(releases, 1, "the exhausted failure releases ordinary traffic once")
+    }
+
+    /// MAC-HEALTH-EXIT-BLIP-TEARDOWN regression: two failed probes, about ten
+    /// seconds, stopped the core and cut every open connection although the
+    /// exit was about to answer again. An outage shorter than the hold keeps
+    /// the session, and a recovery starts the next outage's hold afresh.
+    func testAShortExitOutageKeepsTheSession() async {
+        let selection = AppProfile.defaults.object(forKey: SettingsKey.selectedProxyTargetName)
+        let originalArmedState = KillSwitchService.isArmed
+        let originalReassert = KillSwitchService.needsSessionExceptionReassert
+        let delayWasProven = SingBoxDelayGate.isProven
+        let app = AppState()
+        defer {
+            app.connectionCoordinator.cancelReconnectTasks()
+            AppProfile.defaults.set(selection, forKey: SettingsKey.selectedProxyTargetName)
+            KillSwitchService.isArmed = originalArmedState
+            KillSwitchService.needsSessionExceptionReassert = originalReassert
+            if delayWasProven { SingBoxDelayGate.prove() } else { SingBoxDelayGate.suspend() }
+        }
+        let chosen = Fixture.realityNode(name: "Los Angeles · Canyon", id: "chosen")
+        app.proxyRegions = [
+            ProxyRegion(id: AppState.managedCatalogRegionID, name: "TONO CLOUD", nodes: [chosen]),
+        ]
+        _ = app.applyProxySelection(chosen.name)
+        app.isConnected = true
+        app.coreRuntime.isRunning = true
+        app.config.tunEnabled = true
+        app.tunInterfaceExists = { _ in true }
+        app.tonoTransport = TonoTransportDescriptor(port: 1080)
+        // Nothing listens on the discard port: the controller's exit check fails.
+        app.coreController = CoreControllerClient(port: 9)
+        SingBoxDelayGate.prove()
+        KillSwitchService.isArmed = true
+        KillSwitchService.needsSessionExceptionReassert = false
+        var runtime = NetworkProtectionOperations()
+        runtime.repairForRelease = {}
+        runtime.coreStatus = { (false, true) }
+        runtime.restoreDNS = { true }
+        runtime.disableSystemProxy = {}
+        runtime.disarm = {}
+        runtime.restrictToBootstrap = {}
+        runtime.refreshKillSwitchStatus = { .confirmed(requiresProtectionRecovery: false) }
+        var teardowns = 0
+        runtime.stopCore = { _ in
+            teardowns += 1
+            return true
+        }
+        runtime.releaseAfterFailure = { KillSwitchService.isArmed = false }
+        app.networkProtection = runtime
+        var state = AppState.CoreMonitorState()
+
+        // Down at 100 s, back at 130 s, down again at 140 s.
+        for (at, reachable) in [(100.0, false), (110, false), (129, false), (130, true), (140, false), (169, false)] {
+            app.raceHealthTrafficProbes = { _, _ in reachable ? .won("Google") : .lost([]) }
+            state.healthCycle = 1
+            let outcome = await app.runCoreMonitorTick(state: &state, uptime: { at })
+            guard outcome == .continueMonitoring else {
+                await app.connectionCoordinator.disconnectSequence?.value
+                return XCTFail("a short outage tore the session down at \(at) s")
+            }
+            if !reachable { XCTAssertEqual(app.lastClassifiedFailure?.code, .coreExitUnreachable) }
+        }
+        XCTAssertTrue(app.isConnected)
+        XCTAssertTrue(KillSwitchService.isArmed, "the barrier stays up through the hold")
+        XCTAssertEqual(teardowns, 0)
     }
 }
