@@ -217,7 +217,8 @@ def kill_image(path):
     if WINDOWS:
         run("taskkill", "/F", "/IM", os.path.basename(path), check=False)
     else:
-        run("sudo", "-n", "pkill", "-9", "-f", path, check=False)
+        # The helper names the core in its own arguments.
+        run("sudo", "-n", "pkill", "-9", "-f", f"^{path}", check=False)
 
 
 def prepare():
