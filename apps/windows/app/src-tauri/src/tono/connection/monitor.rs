@@ -19,7 +19,8 @@ use crate::tono::{
     bootstrap, commands, signed_apps,
     connection_health::{
         CoreSample, EVENT_REBUILD_CAP, HealthLegs, InPlaceVerdict, NetworkChangeOutcome, NetworkEventProbeEffect,
-        NetworkEventProbePlan, UplinkRead, apply_network_event_probe,         classify_core_sample, commit_core_baseline, connection_loop_continues, core_change_fires,
+        NetworkEventProbePlan, ProbeFailure, UplinkRead, apply_network_event_probe,
+        classify_core_sample, classify_probe_failure, commit_core_baseline, connection_loop_continues, core_change_fires,
         core_identity_change_owned, exit_probe_due, gate_event_rebuild,
         health_threshold_reached, in_place_verdict, kill_switch_unhealthy_for_monitor,
         monitor_requires_reconnect, network_change_audited, network_event_fires, next_network_events_counter,
@@ -846,8 +847,13 @@ mod protection_resync_tests {
 /// F2 leg 2: a real App request, never controller IPC as traffic proof. Strict
 /// health may retain domestic-only service, but admission still requires cloud.
 pub(super) async fn periodic_data_plane_probe_failed(state: &Arc<TonoState>, app: &AppHandle) -> bool {
+    data_plane_probe_failure(state, app).await.is_some()
+}
+
+/// [`periodic_data_plane_probe_failed`], with where a failed probe stopped.
+async fn data_plane_probe_failure(state: &Arc<TonoState>, app: &AppHandle) -> Option<ProbeFailure> {
     match verify_session_health(state).await {
-        Ok(None) => false,
+        Ok(None) => None,
         Ok(Some(error)) => {
             // Keep the live strict session, not a success claim for its failed
             // cloud/Home leg. Feed the existing route-instability signal and
@@ -859,15 +865,16 @@ pub(super) async fn periodic_data_plane_probe_failed(state: &Arc<TonoState>, app
                 error,
             });
             note_route_probe_failure(state, app).await;
-            false
+            None
         }
         Err(err) => {
+            let failure = classify_probe_failure(&err);
             state.audit().log(AuditEvent::HealthProbeFail {
                 probe: "tunDataPlane",
                 error: err,
             });
             note_route_probe_failure(state, app).await;
-            true
+            Some(failure)
         }
     }
 }
@@ -900,10 +907,24 @@ pub(super) async fn in_place_hold_still_proven(
     if last_proof.is_some_and(|at| at.elapsed() < NETWORK_EVENT_PROBE_COOLDOWN) {
         return true;
     }
-    let failed = periodic_data_plane_probe_failed(state, app).await;
-    *last_proof = if failed { None } else { Some(std::time::Instant::now()) };
-    legs.observe_probe(failed);
-    !failed
+    let proven = observe_data_plane_probe(state, app, legs).await;
+    *last_proof = proven.then(std::time::Instant::now);
+    proven
+}
+
+/// Run one data-plane probe and record it on the probe leg. Returns whether it succeeded.
+async fn observe_data_plane_probe(state: &Arc<TonoState>, app: &AppHandle, legs: &mut HealthLegs) -> bool {
+    let began = std::time::Instant::now();
+    match data_plane_probe_failure(state, app).await {
+        None => {
+            legs.observe_probe_ok();
+            true
+        }
+        Some(failure) => {
+            legs.observe_probe_failure(failure, began, std::time::Instant::now());
+            false
+        }
+    }
 }
 
 pub(super) async fn network_monitor_loop(state: Arc<TonoState>, app: AppHandle) {
@@ -1015,9 +1036,9 @@ pub(super) async fn network_monitor_loop(state: Arc<TonoState>, app: AppHandle) 
             if owned_direct_reload {
                 // TUN permit is retracted for this session's own reload; a failed probe is not
                 // evidence the tunnel died.
-                legs.observe_probe(false);
+                legs.observe_probe_ok();
             } else {
-                legs.observe_probe(periodic_data_plane_probe_failed(&state, &app).await);
+                observe_data_plane_probe(&state, &app, &mut legs).await;
             }
         }
         let health_invalid = legs.invalid();
@@ -1290,7 +1311,7 @@ pub(super) async fn network_monitor_loop(state: Arc<TonoState>, app: AppHandle) 
                 Type::Service,
                 "Tono: Windows reported a network change, but the locked TUN data plane remains healthy; keeping Connected"
             );
-            legs.observe_probe(false);
+            legs.observe_probe_ok();
             let generation = state.lock().await.connect_generation;
             let _ = refresh_control_plane_pins_once(&state, generation).await;
         }

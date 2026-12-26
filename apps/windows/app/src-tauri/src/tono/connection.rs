@@ -95,7 +95,7 @@ use crate::{
 
 pub use crate::tono::connection_health::{
     CORE_MISSING_SUSTAINED_SAMPLES, CoreSample, HEALTH_FAILURE_THRESHOLD, HealthLegs, NETWORK_EVENT_DEBOUNCE,
-    NetworkChangeOutcome, classify_core_sample, connection_loop_continues, core_change_fires,
+    NetworkChangeOutcome, ProbeFailure, classify_core_sample, connection_loop_continues, core_change_fires,
     health_threshold_reached, kill_switch_unhealthy, kill_switch_unhealthy_for_monitor,
     monitor_requires_reconnect, network_event_fires, owned_direct_reload_in_flight,
     protected_dns_unhealthy, startup_resume_guards_hold, startup_runtime_is_resume_candidate,
