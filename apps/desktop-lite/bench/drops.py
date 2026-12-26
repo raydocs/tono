@@ -1,6 +1,8 @@
 """The route goes away and comes back while nobody touches the app.
 
-python drops.py <folder with TonoLite, tono-lite-helper and tono-lite-core>
+python drops.py <folder with TonoLite, tono-lite-helper and tono-lite-core> node|network
+
+"node" leaves this machine's own network alone; "network" takes it away.
 
 session.py's machine, account server and node. The app stays open; each part
 takes the node or this machine's network away for a while, and the connection
@@ -10,7 +12,9 @@ blocked or answered by the home gateway, never by the real site.
 
 import http.server
 import os
+import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -108,15 +112,19 @@ def start_node():
     s.node = s.start_node()
 
 
-routes = []
+routes, rescue = [], []
 
 
 def network_off():
-    """No way out, as when Wi-Fi drops. A Windows runner loses only its
-    default route: it may not get a disabled card back."""
+    """No way out, as when Wi-Fi drops. A runner loses only its default
+    route: it may not get a disabled card back."""
     if not s.WINDOWS:
-        routes[:] = [s.network_card()]
-        s.run("sudo", "-n", "ifconfig", routes[0], "down")
+        text = s.run("route", "-n", "get", "default")
+        routes[:] = [line.split()[-1] for line in text.splitlines() if "gateway:" in line]
+        # Even if this script dies, the machine gets its way out back.
+        rescue.append(subprocess.Popen(["sh", "-c", f"sleep 60; sudo -n route -n add default {routes[0]}"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
+        s.run("sudo", "-n", "route", "-n", "delete", "default")
         return
     text = s.run("powershell", "-NoProfile", "-Command",
                  "Get-NetRoute -DestinationPrefix 0.0.0.0/0 -PolicyStore ActiveStore | Where-Object NextHop -ne '0.0.0.0'"
@@ -129,7 +137,8 @@ def network_off():
 
 def network_on():
     if not s.WINDOWS:
-        s.run("sudo", "-n", "ifconfig", routes[0], "up")
+        s.run("sudo", "-n", "route", "-n", "add", "default", routes[0], check=False)
+        os.killpg(rescue.pop().pid, signal.SIGKILL)
         until(lambda: "interface:" in s.run("route", "-n", "get", "default", check=False), 30)
         return
     for index, hop, metric in routes:
@@ -176,9 +185,10 @@ def scenario():
     def resume():
         s.psutil.Process(s.node.pid).resume()
 
-    outage("the node pauses", 5, 15, pause, resume, keeps=True)
-    outage("the node restarts", 3, 30, stop_node, start_node)
-    outage("the node is away", 40, 90, stop_node, start_node)
+    if sys.argv[2] == "node":
+        outage("the node pauses", 5, 15, pause, resume, keeps=True)
+        outage("the node restarts", 3, 30, stop_node, start_node)
+        outage("the node is away", 40, 90, stop_node, start_node)
 
     def away():
         stop_node()
@@ -188,12 +198,14 @@ def scenario():
         network_on()
         start_node()
 
-    outage("the network is away", 25, 90, away, back)
+    if sys.argv[2] == "network":
+        outage("the network is away", 25, 90, away, back)
 
     def core():
         s.kill_image(s.CORE)
 
-    outage("the core is killed", 0, 45, core, lambda: None)
+    if sys.argv[2] == "node":
+        outage("the core is killed", 0, 45, core, lambda: None)
 
     def boot():
         nonlocal helper
@@ -203,8 +215,18 @@ def scenario():
         helper.wait(timeout=20)
         helper = s.start_helper()
 
-    outage("the helper starts without a network", 30, 90, boot, back)
+    if sys.argv[2] == "network":
+        outage("the helper starts without a network", 30, 90, boot, back)
+    else:
+        silence()
 
+    window.kill()
+    last = app("sign-out")
+    expect("signing out disconnects", last.get("phase") == "off", last.get("phase", last))
+    s.kill_image(s.HELPER)
+
+
+def silence():
     print(f"SESSION -- nothing is said for {IDLE} s")
     until(works, 60)
     before = [p.pid for p in s.psutil.process_iter(["exe"]) if p.info["exe"] == s.CORE]
@@ -217,11 +239,6 @@ def scenario():
     after = [p.pid for p in s.psutil.process_iter(["exe"]) if p.info["exe"] == s.CORE]
     expect("a silent connection still answers", said == "home", said)
     expect("the core was not replaced", before == after, (before, after))
-
-    window.kill()
-    last = app("sign-out")
-    expect("signing out disconnects", last.get("phase") == "off", last.get("phase", last))
-    s.kill_image(s.HELPER)
 
 
 if __name__ == "__main__":

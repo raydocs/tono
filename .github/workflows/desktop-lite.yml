@@ -301,10 +301,10 @@ jobs:
         if: always() && env.PYTHON != ''
         timeout-minutes: 15
         run: '"$PYTHON" -u apps/desktop-lite/bench/session.py session'
-      - name: Take the node and the network away
+      - name: Take the node away
         if: always() && env.PYTHON != ''
-        timeout-minutes: 20
-        run: '"$PYTHON" -u apps/desktop-lite/bench/drops.py session'
+        timeout-minutes: 15
+        run: '"$PYTHON" -u apps/desktop-lite/bench/drops.py session node'
       - name: Install the released app (Windows)
         if: always() && env.PYTHON != '' && runner.os == 'Windows'
         shell: pwsh
@@ -332,6 +332,11 @@ jobs:
         if: always() && env.PYTHON != ''
         timeout-minutes: 15
         run: '"$PYTHON" -u apps/desktop-lite/bench/package.py session plain-out/* tested-out/* build1-out/* feed'
+      # Last: a runner that does not get its network back loses the job's log.
+      - name: Take the network away
+        if: always() && env.PYTHON != ''
+        timeout-minutes: 10
+        run: '"$PYTHON" -u apps/desktop-lite/bench/drops.py session network'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: test-package-${{ matrix.os }}
