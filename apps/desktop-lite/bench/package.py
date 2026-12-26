@@ -238,8 +238,26 @@ def scenario():
     before = service()
     s.kill_image(s.HELPER)
     s.kill_image(s.CORE)
-    expect("AI stays blocked", not opens(s.AI_NAME) and not opens(s.AI_ADDRESS))
+    # The system may have it back within seconds, so what counts is who
+    # answers until then: nobody, or the home gateway, never the real site.
+    answers, back = {s.AI_NAME: [], s.AI_ADDRESS: []}, threading.Event()
+
+    def ask(host):
+        while not back.is_set():
+            answers[host].append(fetch(host, timeout=2))
+            time.sleep(0.1)
+
+    asking = [threading.Thread(target=ask, args=(host,)) for host in answers]
+    for thread in asking:
+        thread.start()
     took = until(lambda: service() not in (None, before) and s.phase() == "connected", 45)
+    back.set()
+    for thread in asking:
+        thread.join()
+    direct = {host: [a[:60] for a in got if a not in (None, "home")] for host, got in answers.items()}
+    expect("AI is blocked at first", all(got[0] is None for got in answers.values()))
+    expect("AI never went out directly", not any(direct.values()),
+           direct if any(direct.values()) else f"{[len(got) for got in answers.values()]} tries")
     expect("the system starts it again and it reconnects", took is not None, f"{took and round(took, 1)} s")
     expect("AI leaves through the home gateway", fetch(s.AI_NAME) == "home")
 
