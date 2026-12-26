@@ -71,7 +71,8 @@ fn admit(text: &str) -> Result<Admitted, &'static str> {
     }
     let route = document["route"].take();
     let dns = document["dns"].take();
-    let outbounds = document["outbounds"].take();
+    let mut outbounds = document["outbounds"].take();
+    keep_alive(&mut outbounds);
     let document = json!({
         "log": {"level": "warn"},
         "dns": dns,
@@ -95,6 +96,20 @@ fn admit(text: &str) -> Result<Admitted, &'static str> {
         document: document.to_string(),
         control: json!({"addr": addr.to_string(), "token": secret}).to_string(),
     })
+}
+
+/// sing-box asks an idle TCP connection for life after 5 minutes. Home routers
+/// and carriers forget one sooner, and it then dies without a word. A value
+/// that `tono-core` compiled wins.
+fn keep_alive(outbounds: &mut Value) {
+    let nodes = outbounds.as_array_mut().into_iter().flatten();
+    for node in nodes.filter(|node| node["type"] == "vless") {
+        for field in ["tcp_keep_alive", "tcp_keep_alive_interval"] {
+            if node.get(field).is_none() {
+                node[field] = json!("45s");
+            }
+        }
+    }
 }
 
 /// No outbound names a file on this machine or turns verification off.
@@ -209,6 +224,30 @@ mod tests {
         let written = admit(&document.to_string()).unwrap().document;
         for gone in ["/etc/hosts", "/tmp/ui", "ssm-api"] {
             assert!(!written.contains(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn only_tcp_nodes_are_kept_alive_and_a_compiled_value_wins() {
+        let mut document = compiled();
+        let at = |d: &Value, kind: &str| {
+            let all = d["outbounds"].as_array().unwrap();
+            all.iter().position(|o| o["type"] == kind).unwrap()
+        };
+        let vless = at(&document, "vless");
+        document["outbounds"][vless]["tcp_keep_alive_interval"] = json!("15s");
+        let written = admit(&document.to_string()).unwrap().document;
+        let written: Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(written["outbounds"][vless]["tcp_keep_alive"], "45s");
+        assert_eq!(
+            written["outbounds"][vless]["tcp_keep_alive_interval"],
+            "15s"
+        );
+        for node in written["outbounds"].as_array().unwrap() {
+            assert_eq!(
+                node.get("tcp_keep_alive").is_some(),
+                node["type"] == "vless"
+            );
         }
     }
 
