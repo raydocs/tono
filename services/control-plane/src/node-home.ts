@@ -10,6 +10,7 @@ import { body, rejectUnexpectedKeys } from './request';
 export const VERIFIED_NODE_HOME_XRAY_VERSIONS: ReadonlySet<string> = new Set([
   '26.3.27',
   '26.11.9',
+  '26.12.22',
 ]);
 
 export const NODE_HOME_METERING_VERSION_MIN = 3;

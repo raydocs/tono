@@ -20,6 +20,8 @@ SERVICE_USER="tono-hy2"
 AUTH_HTTP_URL="http://127.0.0.1:18765/auth"
 AUTH_HTTP_PY="$INSTALL_ROOT/auth-http.py"
 AUTH_ALLOWLIST="$INSTALL_ROOT/auth-allow.sha256"
+STATS_SETTINGS="$INSTALL_ROOT/stats-api.json"
+STATS_PORT=18766
 
 fail() {
   printf 'Tono hy2 operation failed: %s\n' "$1" >&2
@@ -491,6 +493,8 @@ restore_bandwidth_backup() {
   local rollback_ok=true
   rm -f "${_bw_staged:-}"
   _bw_staged=""
+  # Written only for the config being undone; an older config has no such API.
+  grep -q '^trafficStats:' "$backup_path" || rm -f "$STATS_SETTINGS"
   if ! cp -a "$backup_path" "${conf_path}.rollback.tmp" || ! mv -f "${conf_path}.rollback.tmp" "$conf_path"; then
     rm -f "${conf_path}.rollback.tmp" >/dev/null 2>&1 || true
     rollback_ok=false
@@ -515,6 +519,27 @@ restore_bandwidth_backup() {
   fi
   printf 'Tono hy2 operation failed: %s; rollback also failed — backup preserved at %s (manual intervention required)\n' "$reason" "$backup_path" >&2
   exit 2
+}
+
+# Swap in a prepared config and restart hy2; any failure puts the old one back.
+activate_staged_config() {
+  local staged=$1 backup=$2 conf=$3 port=$4 change=$5
+  mv -f "$staged" "$conf"
+  _bw_staged=""
+  if ! chmod 0640 "$conf"; then
+    restore_bandwidth_backup "$backup" "$conf" "$port" "could not set hy2 config permissions"
+  fi
+  if getent group "$SERVICE_USER" >/dev/null 2>&1; then
+    if ! chown "root:$SERVICE_USER" "$conf"; then
+      restore_bandwidth_backup "$backup" "$conf" "$port" "could not set hy2 config ownership"
+    fi
+  fi
+  if ! systemctl restart "$SERVICE_NAME" >/dev/null 2>&1; then
+    restore_bandwidth_backup "$backup" "$conf" "$port" "systemctl restart failed during $change change"
+  fi
+  if ! wait_hy2_healthy "$port"; then
+    restore_bandwidth_backup "$backup" "$conf" "$port" "hy2 did not become healthy after $change change"
+  fi
 }
 
 set_bandwidth() {
@@ -589,22 +614,7 @@ PY
   fi
   changed=$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["changed"] else "0")' "$summary")
   if [[ $changed == "1" ]]; then
-    mv -f "$staged" "$conf"
-    _bw_staged=""
-    if ! chmod 0640 "$conf"; then
-      restore_bandwidth_backup "$backup" "$conf" "$port" "could not set hy2 config permissions"
-    fi
-    if getent group "$SERVICE_USER" >/dev/null 2>&1; then
-      if ! chown "root:$SERVICE_USER" "$conf"; then
-        restore_bandwidth_backup "$backup" "$conf" "$port" "could not set hy2 config ownership"
-      fi
-    fi
-    if ! systemctl restart "$SERVICE_NAME" >/dev/null 2>&1; then
-      restore_bandwidth_backup "$backup" "$conf" "$port" "systemctl restart failed during bandwidth change"
-    fi
-    if ! wait_hy2_healthy "$port"; then
-      restore_bandwidth_backup "$backup" "$conf" "$port" "hy2 did not become healthy after bandwidth change"
-    fi
+    activate_staged_config "$staged" "$backup" "$conf" "$port" bandwidth
   fi
   cleanup_bandwidth_temps
   trap - EXIT RETURN
@@ -617,6 +627,116 @@ data = json.loads(sys.argv[1])
 data["xrayPid"] = int(sys.argv[2])
 data["xrayUntouched"] = True
 print(json.dumps(data))
+PY
+}
+
+# Loopback-only statistics API for the exit agent: /online and /kick cut revoked
+# sessions, /traffic counts bytes. The API alone changes nothing for customers;
+# the agent uses it only when TONO_HY2_KICK_REVOKED or TONO_HY2_METERING is set.
+patch_hy2_config_stats() {
+  python3 - "$1" "$2" "$STATS_PORT" "$STATS_SETTINGS" "${3:-}" <<'PY'
+import json, os, pathlib, re, secrets, sys
+
+path, wanted, port, settings_path, dry_run = sys.argv[1:6]
+target = pathlib.Path(path)
+text = target.read_text(encoding="utf-8")
+block_re = re.compile(
+    r"(?m)^trafficStats:[ \t]*\r?\n  listen: 127\.0\.0\.1:(\d+)[ \t]*\r?\n  secret: ([0-9a-f]{64})[ \t]*(?:\r?\n|\Z)"
+)
+found = block_re.findall(text)
+if len(re.findall(r"(?m)^[\"']?trafficStats[\"']?[ \t]*:", text)) != len(found) or len(found) > 1:
+    raise SystemExit("hy2 trafficStats was edited by hand; review it before changing it")
+enabled = bool(found)
+settings = pathlib.Path(settings_path)
+if wanted == "on":
+    listen, secret = found[0] if found else (port, secrets.token_hex(32))
+    if not found:
+        text = text.rstrip("\r\n") + f"\ntrafficStats:\n  listen: 127.0.0.1:{listen}\n  secret: {secret}\n"
+elif found:
+    text = block_re.sub("", text, count=1)
+changed = enabled != (wanted == "on")
+if not dry_run:
+    if changed:
+        target.write_text(text, encoding="utf-8")
+    if wanted == "on":
+        # The agent reads the secret from here; it is never printed.
+        staged = settings.with_suffix(".new")
+        staged.unlink(missing_ok=True)
+        descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump({"port": int(listen), "secret": secret}, output)
+        os.replace(staged, settings)
+print(json.dumps({"changed": changed, "trafficStats": wanted == "on", "previous": enabled}))
+PY
+}
+
+verify_stats_api() {
+  python3 - "$STATS_SETTINGS" <<'PY'
+import http.client, json, pathlib, sys, time
+
+settings = json.loads(pathlib.Path(sys.argv[1]).read_text())
+def status(headers):
+    connection = http.client.HTTPConnection("127.0.0.1", settings["port"], timeout=3)
+    connection.request("GET", "/online", headers=headers)
+    return connection.getresponse().status
+for attempt in range(25):
+    try:
+        ok = status({"Authorization": settings["secret"]}) == 200 and status({}) == 401
+        raise SystemExit(0 if ok else 1)
+    except OSError:
+        time.sleep(0.2)
+raise SystemExit(1)
+PY
+}
+
+set_traffic_stats() {
+  require_root
+  local wanted=${1:-} dry_run=""
+  [[ $wanted == on || $wanted == off ]] || fail "expected on or off for set-traffic-stats"
+  case "${2:-}" in
+    "") ;;
+    --dry-run) dry_run=1 ;;
+    *) fail "unknown set-traffic-stats option: $2" ;;
+  esac
+  for command_name in chmod chown cp getent grep mktemp mv python3 rm seq sleep ss systemctl; do
+    require_command "$command_name"
+  done
+  xray_is_active || fail "tono-xray must stay running; set-traffic-stats does not replace Reality"
+  hy2_is_installed || fail "tono-hy2 is not installed"
+  local conf port xray_pid staged backup summary
+  conf=$(hy2_config_path) || fail "tono-hy2 config is missing"
+  port=$(hy2_listen_port "$conf") || fail "could not determine hy2 listen port"
+  xray_pid=$(systemctl show "$XRAY_SERVICE" -p MainPID --value)
+  staged=$(mktemp "${conf}.bw.XXXXXX")
+  backup=$(mktemp "${conf}.bak.XXXXXX")
+  _bw_staged=$staged
+  _bw_backup=$backup
+  trap 'rm -f "${_bw_staged:-}" "${_bw_backup:-}"' EXIT
+  cp -a "$conf" "$staged"
+  cp -a "$conf" "$backup"
+  summary=$(patch_hy2_config_stats "$staged" "$wanted" "$dry_run") ||
+    fail "could not update hy2 trafficStats settings"
+  if [[ -z $dry_run ]]; then
+    if [[ $summary == *'"changed": true'* ]]; then
+      if [[ $wanted == on ]] && ss -H -ltn "sport = :$STATS_PORT" 2>/dev/null | grep -q .; then
+        rm -f "$STATS_SETTINGS"
+        fail "the hy2 stats port is already in use"
+      fi
+      activate_staged_config "$staged" "$backup" "$conf" "$port" "traffic stats"
+    fi
+    if [[ $wanted == off ]]; then
+      rm -f "$STATS_SETTINGS"
+    elif ! verify_stats_api; then
+      restore_bandwidth_backup "$backup" "$conf" "$port" "the hy2 stats API did not answer as expected"
+    fi
+  fi
+  rm -f "$_bw_staged" "$_bw_backup"
+  trap - EXIT
+  [[ $(systemctl show "$XRAY_SERVICE" -p MainPID --value) == "$xray_pid" ]] ||
+    fail "tono-xray pid changed during hy2 set-traffic-stats"
+  python3 - "$summary" "${dry_run:-0}" <<'PY'
+import json, sys
+print(json.dumps({**json.loads(sys.argv[1]), "dryRun": sys.argv[2] == "1", "xrayUntouched": True}))
 PY
 }
 
@@ -726,7 +846,7 @@ rollback_deployment() {
   fi
   systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true
   systemctl disable --now "$AUTH_SERVICE_NAME" >/dev/null 2>&1 || true
-  rm -f "$SERVICE_PATH" "$AUTH_SERVICE_PATH" "$INSTALL_ROOT/current" "$AUTH_HTTP_PY" "$AUTH_ALLOWLIST"
+  rm -f "$SERVICE_PATH" "$AUTH_SERVICE_PATH" "$INSTALL_ROOT/current" "$AUTH_HTTP_PY" "$AUTH_ALLOWLIST" "$STATS_SETTINGS"
   rm -rf "$release"
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl is-active --quiet "$XRAY_SERVICE" || fail "tono-xray was disturbed during hy2 rollback"
@@ -774,7 +894,7 @@ apply_deployment() {
       systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1 || true
       systemctl disable --now "$AUTH_SERVICE_NAME" >/dev/null 2>&1 || true
       rm -f "$SERVICE_PATH" "$SERVICE_PATH.new" "$INSTALL_ROOT/current" "$INSTALL_ROOT/current.new"
-      rm -f "$AUTH_SERVICE_PATH" "$AUTH_HTTP_PY" "$AUTH_ALLOWLIST"
+      rm -f "$AUTH_SERVICE_PATH" "$AUTH_HTTP_PY" "$AUTH_ALLOWLIST" "$STATS_SETTINGS"
       rm -rf "$release"
       systemctl daemon-reload >/dev/null 2>&1 || true
       systemctl reset-failed "$SERVICE_NAME" "$AUTH_SERVICE_NAME" >/dev/null 2>&1 || true
@@ -935,5 +1055,6 @@ case "$mode" in
   sync-identities) sync_identities apply "$@" ;;
   sync-identities-dry-run) sync_identities dry-run "$@" ;;
   set-bandwidth) set_bandwidth "$@" ;;
-  *) fail "expected preflight, apply, rollback, sync-identities, sync-identities-dry-run, or set-bandwidth" ;;
+  set-traffic-stats) set_traffic_stats "$@" ;;
+  *) fail "expected preflight, apply, rollback, sync-identities, sync-identities-dry-run, set-bandwidth, or set-traffic-stats" ;;
 esac
