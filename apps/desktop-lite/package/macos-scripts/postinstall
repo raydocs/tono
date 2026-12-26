@@ -1,0 +1,9 @@
+#!/bin/bash
+# Runs as root: starts the helper for the user at the screen.
+set -eu
+owner=$(stat -f %u /dev/console)
+if [ "$owner" = 0 ]; then
+  echo "Nobody is signed in at the screen." >&2
+  exit 1
+fi
+/Library/PrivilegedHelperTools/com.raydocs.tono.lite/tono-lite-helper install --owner "$owner"

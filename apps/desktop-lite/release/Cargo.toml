@@ -1,0 +1,15 @@
+[package]
+name = "tono-lite-release"
+description = "Tono light prototype: which build this is and which releases it may install"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+segue-client.workspace = true
+
+[dev-dependencies]
+segue-client.workspace = true
+serde_json.workspace = true

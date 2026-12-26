@@ -1,0 +1,33 @@
+[package]
+name = "tono-lite-core"
+description = "Tono light prototype: profile, plan and session, shared by Windows and macOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+netdev = { version = "0.40", default-features = false, features = ["gateway"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
+segue-app-core.workspace = true
+segue-client.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tono-core.workspace = true
+tono-lite-release.workspace = true
+tono-segue-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[dev-dependencies]
+serde_yaml_ng = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

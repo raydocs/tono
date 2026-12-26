@@ -1,0 +1,341 @@
+name: Desktop lite
+
+# The light desktop prototype (apps/desktop-lite) and its comparison with the
+# released app. Not called by ci-gate and never makes a release: the test
+# packages are artifacts of the run, for the owner, and expire after 7 days.
+on:
+  pull_request:
+    paths:
+      - 'apps/desktop-lite/**'
+      - '.github/workflows/desktop-lite.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-lite-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  released-windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Measure the released Windows app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pip install --quiet psutil pillow
+          gh release download v0.0.89 --repo $env:GITHUB_REPOSITORY --pattern 'Tono_*_x64-setup.exe' --dir $env:RUNNER_TEMP
+          $setup = Get-ChildItem "$env:RUNNER_TEMP/Tono_*_x64-setup.exe"
+          $process = Start-Process $setup.FullName '/S' -PassThru
+          if (-not $process.WaitForExit(300000) -or $process.ExitCode -ne 0) { throw 'install failed' }
+          $folder = Join-Path $env:ProgramFiles 'Tono'
+          Get-ChildItem $folder -Recurse -File | Sort-Object Length -Descending | Select-Object -First 12 Length, FullName | Format-Table -AutoSize
+          'SIZE setup {0:N1} MB, installed {1:N1} MB' -f ($setup.Length / 1MB), ((Get-ChildItem $folder -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+          Get-Process *tono* | Select-Object Name, @{n='PrivateMB';e={[math]::Round($_.PrivateMemorySize64/1MB,1)}} | Format-Table
+          python apps/desktop-lite/bench/measure.py tono-windows (Join-Path $folder 'Tono.exe')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: released-windows
+          path: '*.png'
+          retention-days: 7
+
+  released-macos:
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Measure the released macOS app
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet psutil pillow pyobjc-framework-Quartz
+          gh release download tono-macos-0.0.89-build90 --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir "$RUNNER_TEMP"
+          ditto -x -k "$RUNNER_TEMP"/Tono-*.zip "$RUNNER_TEMP/app"
+          app="$RUNNER_TEMP/app/Tono.app"
+          echo "SIZE zip $(du -m "$RUNNER_TEMP"/Tono-*.zip | cut -f1) MB, app $(du -sm "$app" | cut -f1) MB"
+          find "$app" -type f -size +1M -exec du -m {} + | sort -rn | head -12
+          "$RUNNER_TEMP/venv/bin/python" apps/desktop-lite/bench/measure.py tono-macos "$app/Contents/MacOS/Tono"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: released-macos
+          path: '*.png'
+          retention-days: 7
+
+  segue-windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and measure Segue's Windows app at the pinned commit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pip install --quiet psutil pillow
+          $rev = [regex]::Match((Get-Content -Raw apps/desktop-lite/Cargo.toml), 'rev = "([0-9a-f]{40})"').Groups[1].Value
+          git init -q $env:RUNNER_TEMP/segue
+          git -C $env:RUNNER_TEMP/segue fetch -q --depth=1 https://github.com/raydocs/segue-app $rev
+          git -C $env:RUNNER_TEMP/segue checkout -q FETCH_HEAD
+          Push-Location $env:RUNNER_TEMP/segue/apps/windows/ui
+          cargo build --release --locked
+          Pop-Location
+          $exe = "$env:RUNNER_TEMP/segue/apps/windows/ui/target/release/Segue.exe"
+          'SIZE Segue.exe {0:N1} MB' -f ((Get-Item $exe).Length / 1MB)
+          python apps/desktop-lite/bench/measure.py segue-windows $exe
+
+  segue-macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and measure Segue's Mac app at the pinned commit
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet psutil pillow pyobjc-framework-Quartz
+          rev=$(grep -oE 'rev = "[0-9a-f]{40}"' apps/desktop-lite/Cargo.toml | head -1 | cut -d'"' -f2)
+          git init -q "$RUNNER_TEMP/segue"
+          git -C "$RUNNER_TEMP/segue" fetch -q --depth=1 https://github.com/raydocs/segue-app "$rev"
+          git -C "$RUNNER_TEMP/segue" checkout -q FETCH_HEAD
+          "$RUNNER_TEMP/segue/apps/macos/scripts/package-macos.sh" --out "$RUNNER_TEMP/out" --allow-missing-kernel
+          app="$RUNNER_TEMP/out/Segue.app"
+          echo "SIZE Segue.app without its kernel $(du -sm "$app" | cut -f1) MB"
+          "$RUNNER_TEMP/venv/bin/python" apps/desktop-lite/bench/measure.py segue-macos "$app/Contents/MacOS/Segue"
+
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: apps/desktop-lite
+      - name: Format, lint and test
+        working-directory: apps/desktop-lite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt -p tono-lite -p tono-lite-core -p tono-lite-helper -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+  # One source tree, built, driven and measured on both systems.
+  lite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # v1.15.0-beta.6
+      SING_BOX_COMMIT: ad93cbc1c4088f025dcc57842f66e76cb8c29085
+      SING_BOX_WINDOWS: a484ebee4dd0835ad6fab1b987f686774667a9532adf4ab586f07561be920125
+      SING_BOX_MACOS: 365e9c4fd5109d8fa95fa064ed9492379ccc37bc2150cc75a7cbf92e5e9ad955
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version: "1.27.1"
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: apps/desktop-lite
+          cache-on-failure: true
+      - name: Build
+        working-directory: apps/desktop-lite
+        run: |
+          cargo build --release --workspace --locked
+          # Signs in at a test server, which a release build refuses.
+          cargo build -p tono-lite --locked
+      - name: Build sing-box
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/sing-box"
+          cd "$RUNNER_TEMP/sing-box"
+          git config core.autocrlf false
+          git fetch -q --depth=1 https://github.com/SagerNet/sing-box "$SING_BOX_COMMIT"
+          git checkout -q FETCH_HEAD
+          # The recipe of the released app's beta.6 change, so the same bytes.
+          CGO_ENABLED=0 GOAMD64=v2 go build -mod=readonly -trimpath \
+            -tags with_gvisor,with_quic,with_utls,with_clash_api \
+            -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.15.0-beta.6-tono-b6.1 -w -s -buildid=" \
+            -o "$RUNNER_TEMP/out/" ./cmd/sing-box
+          cd "$RUNNER_TEMP/out"
+          openssl dgst -sha256 -r sing-box* | tee sum
+          grep -q "^${{ runner.os == 'Windows' && env.SING_BOX_WINDOWS || env.SING_BOX_MACOS }} " sum
+      - name: Collect
+        run: |
+          set -euo pipefail
+          mkdir -p lite && cd lite
+          for name in TonoLite tono-lite-helper; do
+            cp ../apps/desktop-lite/target/release/$name* .
+          done
+          rm -f ./*.d ./*.pdb
+          for core in "$RUNNER_TEMP"/out/sing-box*; do
+            cp "$core" "tono-lite-core${core##*sing-box}"
+          done
+          mkdir ../session && cp ./* ../session
+          cp ../apps/desktop-lite/target/debug/TonoLite* ../session
+          rm -f ../session/*.d ../session/*.pdb
+          ls -l
+          tar -cJf ../lite.tar.xz .
+          echo "SIZE compressed $(du -m ../lite.tar.xz | cut -f1) MB, installed $(du -sm . | cut -f1) MB"
+      # Unsigned, to try on the owner's own machines; never released. The second
+      # one holds the debug app, which can sign in at the test server.
+      - name: Build the test packages
+        run: |
+          set -euo pipefail
+          (cd apps/desktop-lite && cargo build --release -p tono-lite-helper --features unsigned-test-package --locked)
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' apps/desktop-lite/Cargo.toml | head -1)
+          pack() {
+            mkdir -p "$1"
+            cp apps/desktop-lite/target/"$2"/TonoLite* apps/desktop-lite/target/release/tono-lite-helper* lite/tono-lite-core* "$1"
+            rm -f "$1"/*.d "$1"/*.pdb
+            apps/desktop-lite/package/pack.sh "$version" "$1" "$1-out"
+          }
+          pack plain release
+          pack tested debug
+          ls -l plain-out tested-out
+          # This repository is public, so anyone signed in can download them.
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} apps/desktop-lite/bench/contents.py plain
+          openssl dgst -sha256 -r plain-out/*
+      # Before the tests: they change the runner's network. The tests install
+      # these same files.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: TonoLite-test-${{ runner.os }}
+          path: plain-out/
+          if-no-files-found: error
+          retention-days: 7
+      # Build 1 updates itself to build 2 from a feed on the runner. The key is
+      # made here and gone afterwards: no other build knows it.
+      - name: Build two versions for the update test
+        working-directory: apps/desktop-lite
+        run: |
+          set -euo pipefail
+          TONO_LITE_RELEASE_SEED=$(openssl rand -hex 32)
+          echo "::add-mask::$TONO_LITE_RELEASE_SEED"
+          echo "TONO_LITE_RELEASE_SEED=$TONO_LITE_RELEASE_SEED" >> "$GITHUB_ENV"
+          export TONO_LITE_RELEASE_SEED
+          TONO_LITE_UPDATE_KEY=$(cargo run -q -p tono-lite-release --example sign --locked -- key)
+          export TONO_LITE_UPDATE_KEY
+          for build in 1 2; do
+            TONO_LITE_BUILD=$build cargo build -p tono-lite -p tono-lite-helper --locked
+            folder="$GITHUB_WORKSPACE/build$build"
+            mkdir "$folder"
+            cp target/debug/TonoLite* target/debug/tono-lite-helper* ../../lite/tono-lite-core* "$folder"
+            rm -rf "$folder"/*.d "$folder"/*.pdb "$folder"/*.dSYM
+          done
+      # The helper starts only a core signed by its own publisher and answers
+      # only an app signed by it. A certificate made for this run stands in.
+      - name: Sign for this machine
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Tono Lite CI' -CertStoreLocation Cert:\CurrentUser\My
+          $public = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cert.RawData)
+          foreach ($name in 'Root', 'TrustedPublisher') {
+            $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($name, 'LocalMachine')
+            $store.Open('ReadWrite'); $store.Add($public); $store.Close()
+          }
+          foreach ($exe in Get-ChildItem lite/*.exe, session/*.exe, build1/*.exe, build2/*.exe) {
+            $signed = Set-AuthenticodeSignature $exe -Certificate $cert -HashAlgorithm SHA256
+            if ($signed.Status -ne 'Valid') { throw "$exe : $($signed.StatusMessage)" }
+          }
+      - name: Pack the two versions
+        run: |
+          set -euo pipefail
+          for build in 1 2; do
+            apps/desktop-lite/package/pack.sh "0.0.$build" "build$build" "build$build-out"
+          done
+      - name: Sign the new version
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -eq 'CN=Tono Lite CI'
+          $signed = Set-AuthenticodeSignature (Get-ChildItem build2-out/*.exe) -Certificate $cert -HashAlgorithm SHA256
+          if ($signed.Status -ne 'Valid') { throw $signed.StatusMessage }
+      - name: Sign the release
+        run: |
+          set -euo pipefail
+          mkdir -p feed/downloads
+          cp build2-out/* feed/downloads/
+          name=$(ls feed/downloads)
+          sum=$(openssl dgst -sha256 -r "feed/downloads/$name" | cut -c1-64)
+          system=$([ "$RUNNER_OS" = Windows ] && echo windows || echo macos)
+          cd apps/desktop-lite
+          cargo run -q -p tono-lite-release --example sign --locked -- \
+            release 2 0.0.2 "https://updates.example/downloads/$name" "$sum" 1 > "../../feed/$system.json"
+      - name: Measure the app
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = Windows ]; then
+            python=python exe=.exe
+            python -m pip install --quiet psutil pillow
+          else
+            python3 -m venv "$RUNNER_TEMP/venv"
+            python="$RUNNER_TEMP/venv/bin/python" exe=
+            "$python" -m pip install --quiet psutil pillow pyobjc-framework-Quartz
+          fi
+          echo "PYTHON=$python" >> "$GITHUB_ENV"
+          "$python" apps/desktop-lite/bench/measure.py "lite-$RUNNER_OS" lite/TonoLite$exe
+          # The window in the log too, for a reviewer who cannot open artifacts.
+          echo "WINDOW $(base64 < "lite-$RUNNER_OS-window.png" | tr -d '\r\n')"
+      - name: Sign in, connect, change and lose the route, sign out
+        if: always() && env.PYTHON != ''
+        timeout-minutes: 15
+        run: '"$PYTHON" -u apps/desktop-lite/bench/session.py session'
+      - name: Install the released app (Windows)
+        if: always() && env.PYTHON != '' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release download v0.0.89 --repo $env:GITHUB_REPOSITORY --pattern 'Tono_*_x64-setup.exe' --dir $env:RUNNER_TEMP
+          $setup = Get-ChildItem "$env:RUNNER_TEMP/Tono_*_x64-setup.exe"
+          $process = Start-Process $setup.FullName '/S' -PassThru
+          if (-not $process.WaitForExit(300000) -or $process.ExitCode -ne 0) {
+            Get-ChildItem $env:ProgramData/Tono* -Recurse -File -Filter *.log | ForEach-Object { "--- $_"; Get-Content $_ -Tail 40 }
+            throw "install failed: $($process.ExitCode)"
+          }
+      - name: Install the released app (macOS)
+        if: always() && env.PYTHON != '' && runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download tono-macos-0.0.89-build90 --repo "$GITHUB_REPOSITORY" --pattern '*.zip' --dir released
+          sudo ditto -x -k released/Tono-*.zip /Applications
+      - name: Install, update, connect and uninstall beside the released app
+        if: always() && env.PYTHON != ''
+        timeout-minutes: 15
+        run: '"$PYTHON" -u apps/desktop-lite/bench/package.py session plain-out/* tested-out/* build1-out/* feed'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: lite-${{ matrix.os }}
+          path: '*.png'
+          retention-days: 7
