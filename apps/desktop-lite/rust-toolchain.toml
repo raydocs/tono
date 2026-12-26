@@ -1,0 +1,5 @@
+# The same channel as Segue's NSH app. The rest of the repository keeps its own.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
