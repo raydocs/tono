@@ -2374,4 +2374,34 @@ mod tests {
         assert!(inner.take_pending_policy_change(current));
         assert!(!inner.take_pending_policy_change(current), "consumption is once");
     }
+
+    /// WIN-POLICY-SYNC-OWNED-GRAPH-TEARDOWN: AI Home and Three-tier run a compiled graph with its
+    /// own DIRECT rules and never read the traffic policy, so a new policy must neither tear a
+    /// connected session down nor leave a deferral behind while connecting. Stable still reads it.
+    #[tokio::test]
+    async fn a_policy_change_leaves_sessions_that_do_not_use_the_policy_alone() {
+        use crate::tono::state::DesktopSessionMode;
+        for (mode, connected) in [
+            (DesktopSessionMode::AiHome, PolicyChangeDisposition::Ignore),
+            (DesktopSessionMode::ThreeTier, PolicyChangeDisposition::Ignore),
+            (DesktopSessionMode::Stable, PolicyChangeDisposition::ReconnectNow),
+        ] {
+            let state = Arc::new(TonoState::for_test());
+            let mut inner = state.lock().await;
+            inner.retire_connection_generation(false);
+            let generation = inner.connect_generation;
+            inner.session_mode = mode;
+            inner.fsm.begin_connect();
+            apply_policy_change_disposition(&mut inner);
+            assert_eq!(
+                inner.take_pending_policy_change(generation),
+                mode == DesktopSessionMode::Stable,
+                "{mode:?} while connecting"
+            );
+            inner.fsm.mark_kill_switch_armed();
+            inner.fsm.mark_session_verified();
+            inner.fsm.connect_succeeded().unwrap();
+            assert_eq!(apply_policy_change_disposition(&mut inner), connected, "{mode:?} while connected");
+        }
+    }
 }
