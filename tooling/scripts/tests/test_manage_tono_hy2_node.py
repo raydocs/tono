@@ -269,7 +269,7 @@ class ManageHy2BandwidthTests(unittest.TestCase):
             self.assertEqual("unknown", out_ig_gbps["serverCapAboveClientCatalogMax"])
             self.assertEqual({"up": "1 gbps"}, out_ig_gbps["rawUnits"])
 
-    def _run_set_bandwidth_harness(self, config_text: str, args: list[str], mode: str = "ok") -> tuple[subprocess.CompletedProcess[str], pathlib.Path, str]:
+    def _run_set_bandwidth_harness(self, config_text: str, args: list[str], mode: str = "ok", command: str = "set-bandwidth") -> tuple[subprocess.CompletedProcess[str], pathlib.Path, str]:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = pathlib.Path(tmpdir)
             install_root = tmp / "opt" / "tono-hy2"
@@ -312,6 +312,7 @@ exec "{real_chmod}" "$@"
             )
             (stub_bin / "ss").write_text(
                 f"""#!/bin/bash
+[[ "$*" == *":18766"* ]] && exit 0
 if [[ "{mode}" == "health_fail_rollback_ok" ]]; then
   n=$(cat "{state_dir}/hy2_restarts")
   if [[ "$n" == "1" ]]; then
@@ -373,6 +374,8 @@ exit 0
             body = body.replace('INSTALL_ROOT="/opt/tono-hy2"', f'INSTALL_ROOT="{install_root}"')
             body = body.replace('SERVICE_PATH="/etc/systemd/system/$SERVICE_NAME"', f'SERVICE_PATH="{systemd_dir}/$SERVICE_NAME"')
             body = body.replace('AUTH_SERVICE_PATH="/etc/systemd/system/$AUTH_SERVICE_NAME"', f'AUTH_SERVICE_PATH="{systemd_dir}/$AUTH_SERVICE_NAME"')
+            # The API itself is exercised against a real hysteria, not here.
+            body = body.replace("verify_stats_api() {", f"verify_stats_api() {{ [[ {mode} != api_fail ]]; return; ", 1)
             harness_script.write_text(body, encoding="utf-8")
             harness_script.chmod(0o755)
 
@@ -381,12 +384,56 @@ exit 0
             env["TONO_HY2_SETTLE_SEC"] = "0"
             if mode == "chmod_fail":
                 env["STUB_CHMOD_FAIL"] = "1"
-            res = subprocess.run(["bash", str(harness_script), "set-bandwidth", *args], capture_output=True, text=True, env=env)
+            res = subprocess.run(["bash", str(harness_script), command, *args], capture_output=True, text=True, env=env)
             log = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
             # Read residual state before temp cleanup.
+            stats = install_root / "stats-api.json"
+            stats_mode = oct(stats.stat().st_mode & 0o777) if stats.exists() else None
             leftovers = [p.name for p in current_dir.iterdir() if ".bw." in p.name or ".bak." in p.name]
             final_conf = conf.read_text(encoding="utf-8")
-            return res, conf, json.dumps({"log": log, "leftovers": leftovers, "final_conf": final_conf})
+            return res, conf, json.dumps({"log": log, "leftovers": leftovers, "final_conf": final_conf, "stats_mode": stats_mode})
+
+    def test_traffic_stats_on_off_dry_run_and_rollback(self) -> None:
+        def run(text: str, *args: str, mode: str = "ok"):
+            res, _, raw = self._run_set_bandwidth_harness(text, list(args), mode, "set-traffic-stats")
+            return res, json.loads(raw)
+
+        res, dry = run(SAMPLE_WITH_BW, "on", "--dry-run")
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertEqual(SAMPLE_WITH_BW, dry["final_conf"])
+        self.assertIsNone(dry["stats_mode"])
+        self.assertNotIn("restart", dry["log"])
+
+        res, on = run(SAMPLE_WITH_BW, "on")
+        self.assertEqual(0, res.returncode, res.stderr)
+        secret = re.search(r"trafficStats:\n  listen: 127\.0\.0\.1:18766\n  secret: ([0-9a-f]{64})\n$", on["final_conf"])
+        self.assertIsNotNone(secret, on["final_conf"])
+        self.assertNotIn(secret.group(1), res.stdout + res.stderr)
+        self.assertEqual("0o600", on["stats_mode"])
+        self.assertEqual([], on["leftovers"])
+        self.assertNotIn("restart tono-xray", on["log"])
+
+        # Again: same secret, and customers are not disconnected a second time.
+        res, again = run(on["final_conf"], "on")
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertEqual(on["final_conf"], again["final_conf"])
+        self.assertNotIn("restart", again["log"])
+
+        res, off = run(on["final_conf"], "off")
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertEqual(SAMPLE_WITH_BW, off["final_conf"])
+        self.assertIsNone(off["stats_mode"])
+
+        for mode in ("health_fail_rollback_ok", "api_fail"):
+            res, failed = run(SAMPLE_WITH_BW, "on", mode=mode)
+            self.assertEqual(1, res.returncode, mode)
+            self.assertEqual(SAMPLE_WITH_BW, failed["final_conf"], mode)
+            self.assertIsNone(failed["stats_mode"], mode)
+
+        by_hand = SAMPLE_WITH_BW + "trafficStats:\n  listen: :9999\n"
+        res, kept = run(by_hand, "on")
+        self.assertEqual(1, res.returncode)
+        self.assertEqual(by_hand, kept["final_conf"])
 
     def test_set_bandwidth_transactions_rollback_noop_and_dry_run(self) -> None:
         # 1. Happy path + xray PID + no temp leaks.

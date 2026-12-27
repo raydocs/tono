@@ -244,12 +244,40 @@ working; use a dedicated entitled test account, never restore the stale password
    and write failure without a false ACK, using isolated test identities. The
    local HTTP regression is not a real systemd/Hysteria acceptance test.
 
-This sync changes subsequent authentication decisions. It does not claim to kick
-already-established QUIC sessions or provide hy2 usage accounting. Existing
+This sync changes subsequent authentication decisions only. Cutting established
+sessions and counting hy2 usage are separate switches, below. Existing
 sessions, real client handshakes and transport acceptance still require node
 validation before publication. A rollback must not restore an obsolete allowlist;
 keep the last verified list or disable the unpublished hy2 transport instead.
 
+
+### Cutting revoked sessions and counting hy2 traffic (both off by default)
+
+Without these, a revoked account keeps using a hy2 connection it already has,
+and hy2 traffic counts toward nobody's quota. Both use hysteria's own statistics
+API. `manage-tono-hy2-node.sh set-traffic-stats on` (or `off`, or `--dry-run`)
+adds it on `127.0.0.1:18766` with a random secret kept in
+`/opt/tono-hy2/stats-api.json` (root, 0600). That restarts hy2 once, dropping
+hy2 sessions; Xray is untouched. The API alone changes nothing for customers.
+
+- `TONO_HY2_KICK_REVOKED=1`: after each allowlist publish, sessions whose
+  credential is not in the list are cut, including those of a disabled node and
+  in `--hy2-roster-only` mode. If the API cannot be used the round is a hy2
+  failure: Xray is still reconciled, and nothing is acknowledged. An idle session
+  is cut when it next sends or receives.
+- `TONO_HY2_METERING=1`: hy2 bytes are added to the account's lifetime total,
+  next to its Xray bytes. **This makes hy2 traffic consume customer quotas, so it
+  needs the owner's consent first.** Traffic from before the first round, or
+  while the switch is off, is never billed. If the counters cannot be read, Xray
+  usage is still reported and only the metering ACK is withheld; the next reading
+  catches up, except for bytes lost when hysteria restarts between readings.
+  `--hy2-roster-only` nodes report no usage, so this has no effect there.
+
+Where Xray serves hy2 itself (`upgrade-tono-xray.sh --move-hy2`) there is no
+allowlist, stats API or kick: the agent keeps the inbound's accounts equal to the
+roster, and `TONO_HY2_METERING` decides whether newly installed ones are counted.
+
+Turn them on one node at a time. To undo, unset the variables; the API may stay.
 
 ### Existing hy2 nodes without an exit-agent (G2 only)
 

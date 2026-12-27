@@ -101,7 +101,7 @@ jobs:
           - Tailscale: edit \`TAILSCALE_TAG\`/\`TAILSCALE_COMMIT\` in \`tooling/scripts/build-tailscale-sidecar.sh\` and run it.
           - Rust: edit every \`rust-toolchain.toml\` and the \`dtolnay/rust-toolchain\` input in \`windows-release.yml\`.
           - Sparkle: bump the exact version in \`project.pbxproj\` and \`Package.resolved\`, and the version in \`THIRD_PARTY_NOTICES.md\`.
-          - Xray: bump \`XRAY_VERSION\` in \`tooling/scripts/provision-tono-node.py\` and \`provision-reality-node.rb\` and roll it to the fleet with the node scripts.
+          - Xray: first confirm that every client build customers still run can connect to the new version. v26.9.8 and later refuse sing-box older than 1.15.0-beta.5 (Reality needs X25519MLKEM768), so an early bump cuts customers off. Then bump \`XRAY_VERSION\` in \`tooling/scripts/provision-tono-node.py\` and \`provision-reality-node.rb\` and roll it to the fleet with the node scripts.
           EOF
           )
           existing=$(gh issue list --state open --label toolchain-drift --json number --jq '.[0].number // empty')

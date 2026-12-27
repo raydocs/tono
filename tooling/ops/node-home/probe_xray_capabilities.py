@@ -804,13 +804,10 @@ def run_probe(xray_bin: str, version_label: str | None, timeout: float) -> dict[
                             "tag": "home:line1:gen1",
                             "protocol": "socks",
                             "settings": {
-                                "servers": [
-                                    {
-                                        "address": "127.0.0.1",
-                                        "port": socks_port,
-                                        "users": [{"user": "user_a", "pass": "pass_a"}],
-                                    }
-                                ]
+                                "address": "127.0.0.1",
+                                "port": socks_port,
+                                "user": "user_a",
+                                "pass": "pass_a",
                             },
                         }
                     ]

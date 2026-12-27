@@ -13,6 +13,7 @@ from typing import Any, Callable
 # Xray >= v26.9.8 enforces X25519MLKEM768 in REALITY ClientHello, which breaks
 # Tono's pinned sing-box (SagerNet/sing-box#4520) and legacy mihomo clients.
 # Keep Xray pinned to v26.3.27 until all client cores support it.
+# The next pin is ready: version and digests in remote/upgrade-tono-xray.sh.
 XRAY_VERSION = "v26.3.27"
 XRAY_ASSETS = {
     "x86_64": ("Xray-linux-64.zip", "23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae"),

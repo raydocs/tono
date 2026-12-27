@@ -1,0 +1,7 @@
+# sing-box versions that customers' Tono builds still run, one per line.
+# A new Xray is not ready for the exits until every one of these connects to it.
+# Add a line when a release ships a new core; remove one only when no supported
+# customer build uses it any more.
+v1.15.0-alpha.12
+v1.15.0-alpha.13
+v1.15.0-beta.6
