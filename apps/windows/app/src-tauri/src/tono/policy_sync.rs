@@ -4,7 +4,8 @@
 //! `StaleRevision` is a benign no-op, a failing download never replaces
 //! the last verified copy, and the cache seeds the tracker across
 //! restarts. A *behavior change* (the validated document differs from the
-//! active one) triggers a protected reconnect — never a release.
+//! active one) triggers a protected reconnect — never a release — when the
+//! session uses the policy (Stable; AI Home and Three-tier do not).
 
 use std::{collections::BTreeSet, net::Ipv4Addr, sync::Arc};
 

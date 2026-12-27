@@ -1418,8 +1418,8 @@ pub(super) enum PolicyChangeDisposition {
     ReconnectNow,
     /// Connecting: record the deferral; the connect commit consumes it.
     DeferUntilConnected,
-    /// Idle, or a release is in flight: the next connect captures the new
-    /// policy on its own, and a teardown during Disconnect is never ours to run.
+    /// Idle, a release is in flight, or the session does not use the policy: the next connect
+    /// captures the new policy on its own, and a teardown during Disconnect is never ours to run.
     Ignore,
 }
 
@@ -1440,7 +1440,13 @@ pub(super) fn policy_change_disposition(status: &ConnectionStatus) -> PolicyChan
 /// deferral when it lands while Connecting. `Connecting` wins over a leftover
 /// `Connected` flag: a forming attempt is already carrying its own snapshot,
 /// and tearing the tunnel down from underneath it is never this path's call.
+///
+/// AI Home and Three-tier run a compiled graph that carries its own DIRECT rules and never reads
+/// the traffic policy, so there is nothing to rebuild (macOS `installManagedTrafficPolicy`).
 pub(super) fn apply_policy_change_disposition(inner: &mut TonoInner) -> PolicyChangeDisposition {
+    if inner.session_mode.uses_owned_graph() {
+        return PolicyChangeDisposition::Ignore;
+    }
     match policy_change_disposition(inner.fsm.status()) {
         PolicyChangeDisposition::DeferUntilConnected => {
             inner.record_pending_policy_change();
