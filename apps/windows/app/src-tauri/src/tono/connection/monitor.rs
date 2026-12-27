@@ -19,7 +19,8 @@ use crate::tono::{
     bootstrap, commands, signed_apps,
     connection_health::{
         CoreSample, EVENT_REBUILD_CAP, HealthLegs, InPlaceVerdict, NetworkChangeOutcome, NetworkEventProbeEffect,
-        NetworkEventProbePlan, UplinkRead, apply_network_event_probe,         classify_core_sample, commit_core_baseline, connection_loop_continues, core_change_fires,
+        NetworkEventProbePlan, ProbeFailure, UplinkRead, apply_network_event_probe,
+        classify_core_sample, classify_probe_failure, commit_core_baseline, connection_loop_continues, core_change_fires,
         core_identity_change_owned, exit_probe_due, gate_event_rebuild,
         health_threshold_reached, in_place_verdict, kill_switch_unhealthy_for_monitor,
         monitor_requires_reconnect, network_change_audited, network_event_fires, next_network_events_counter,
@@ -846,8 +847,13 @@ mod protection_resync_tests {
 /// F2 leg 2: a real App request, never controller IPC as traffic proof. Strict
 /// health may retain domestic-only service, but admission still requires cloud.
 pub(super) async fn periodic_data_plane_probe_failed(state: &Arc<TonoState>, app: &AppHandle) -> bool {
+    data_plane_probe_failure(state, app).await.is_some()
+}
+
+/// [`periodic_data_plane_probe_failed`], with where a failed probe stopped.
+async fn data_plane_probe_failure(state: &Arc<TonoState>, app: &AppHandle) -> Option<ProbeFailure> {
     match verify_session_health(state).await {
-        Ok(None) => false,
+        Ok(None) => None,
         Ok(Some(error)) => {
             // Keep the live strict session, not a success claim for its failed
             // cloud/Home leg. Feed the existing route-instability signal and
@@ -859,15 +865,16 @@ pub(super) async fn periodic_data_plane_probe_failed(state: &Arc<TonoState>, app
                 error,
             });
             note_route_probe_failure(state, app).await;
-            false
+            None
         }
         Err(err) => {
+            let failure = classify_probe_failure(&err);
             state.audit().log(AuditEvent::HealthProbeFail {
                 probe: "tunDataPlane",
                 error: err,
             });
             note_route_probe_failure(state, app).await;
-            true
+            Some(failure)
         }
     }
 }
@@ -900,10 +907,24 @@ pub(super) async fn in_place_hold_still_proven(
     if last_proof.is_some_and(|at| at.elapsed() < NETWORK_EVENT_PROBE_COOLDOWN) {
         return true;
     }
-    let failed = periodic_data_plane_probe_failed(state, app).await;
-    *last_proof = if failed { None } else { Some(std::time::Instant::now()) };
-    legs.observe_probe(failed);
-    !failed
+    let proven = observe_data_plane_probe(state, app, legs).await;
+    *last_proof = proven.then(std::time::Instant::now);
+    proven
+}
+
+/// Run one data-plane probe and record it on the probe leg. Returns whether it succeeded.
+async fn observe_data_plane_probe(state: &Arc<TonoState>, app: &AppHandle, legs: &mut HealthLegs) -> bool {
+    let began = std::time::Instant::now();
+    match data_plane_probe_failure(state, app).await {
+        None => {
+            legs.observe_probe_ok();
+            true
+        }
+        Some(failure) => {
+            legs.observe_probe_failure(failure, began, std::time::Instant::now());
+            false
+        }
+    }
 }
 
 pub(super) async fn network_monitor_loop(state: Arc<TonoState>, app: AppHandle) {
@@ -1015,9 +1036,9 @@ pub(super) async fn network_monitor_loop(state: Arc<TonoState>, app: AppHandle) 
             if owned_direct_reload {
                 // TUN permit is retracted for this session's own reload; a failed probe is not
                 // evidence the tunnel died.
-                legs.observe_probe(false);
+                legs.observe_probe_ok();
             } else {
-                legs.observe_probe(periodic_data_plane_probe_failed(&state, &app).await);
+                observe_data_plane_probe(&state, &app, &mut legs).await;
             }
         }
         let health_invalid = legs.invalid();
@@ -1290,7 +1311,7 @@ pub(super) async fn network_monitor_loop(state: Arc<TonoState>, app: AppHandle) 
                 Type::Service,
                 "Tono: Windows reported a network change, but the locked TUN data plane remains healthy; keeping Connected"
             );
-            legs.observe_probe(false);
+            legs.observe_probe_ok();
             let generation = state.lock().await.connect_generation;
             let _ = refresh_control_plane_pins_once(&state, generation).await;
         }
@@ -1397,8 +1418,8 @@ pub(super) enum PolicyChangeDisposition {
     ReconnectNow,
     /// Connecting: record the deferral; the connect commit consumes it.
     DeferUntilConnected,
-    /// Idle, or a release is in flight: the next connect captures the new
-    /// policy on its own, and a teardown during Disconnect is never ours to run.
+    /// Idle, a release is in flight, or the session does not use the policy: the next connect
+    /// captures the new policy on its own, and a teardown during Disconnect is never ours to run.
     Ignore,
 }
 
@@ -1419,7 +1440,13 @@ pub(super) fn policy_change_disposition(status: &ConnectionStatus) -> PolicyChan
 /// deferral when it lands while Connecting. `Connecting` wins over a leftover
 /// `Connected` flag: a forming attempt is already carrying its own snapshot,
 /// and tearing the tunnel down from underneath it is never this path's call.
+///
+/// AI Home and Three-tier run a compiled graph that carries its own DIRECT rules and never reads
+/// the traffic policy, so there is nothing to rebuild (macOS `installManagedTrafficPolicy`).
 pub(super) fn apply_policy_change_disposition(inner: &mut TonoInner) -> PolicyChangeDisposition {
+    if inner.session_mode.uses_owned_graph() {
+        return PolicyChangeDisposition::Ignore;
+    }
     match policy_change_disposition(inner.fsm.status()) {
         PolicyChangeDisposition::DeferUntilConnected => {
             inner.record_pending_policy_change();
@@ -2352,5 +2379,35 @@ mod tests {
         inner.fsm.connect_succeeded().unwrap();
         assert!(inner.take_pending_policy_change(current));
         assert!(!inner.take_pending_policy_change(current), "consumption is once");
+    }
+
+    /// WIN-POLICY-SYNC-OWNED-GRAPH-TEARDOWN: AI Home and Three-tier run a compiled graph with its
+    /// own DIRECT rules and never read the traffic policy, so a new policy must neither tear a
+    /// connected session down nor leave a deferral behind while connecting. Stable still reads it.
+    #[tokio::test]
+    async fn a_policy_change_leaves_sessions_that_do_not_use_the_policy_alone() {
+        use crate::tono::state::DesktopSessionMode;
+        for (mode, connected) in [
+            (DesktopSessionMode::AiHome, PolicyChangeDisposition::Ignore),
+            (DesktopSessionMode::ThreeTier, PolicyChangeDisposition::Ignore),
+            (DesktopSessionMode::Stable, PolicyChangeDisposition::ReconnectNow),
+        ] {
+            let state = Arc::new(TonoState::for_test());
+            let mut inner = state.lock().await;
+            inner.retire_connection_generation(false);
+            let generation = inner.connect_generation;
+            inner.session_mode = mode;
+            inner.fsm.begin_connect();
+            apply_policy_change_disposition(&mut inner);
+            assert_eq!(
+                inner.take_pending_policy_change(generation),
+                mode == DesktopSessionMode::Stable,
+                "{mode:?} while connecting"
+            );
+            inner.fsm.mark_kill_switch_armed();
+            inner.fsm.mark_session_verified();
+            inner.fsm.connect_succeeded().unwrap();
+            assert_eq!(apply_policy_change_disposition(&mut inner), connected, "{mode:?} while connected");
+        }
     }
 }
