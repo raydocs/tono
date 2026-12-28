@@ -25,7 +25,7 @@ percent-encoding = "2.3.2"
 fast-uuid-v7 = "0.1.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = "0.61"
+windows-sys = "0.101"
 
 [build-dependencies]
 tauri-plugin = { version = "2", features = ["build"] }
