@@ -35,6 +35,12 @@ nonisolated extension ConfigPipeline {
         return nil
     }
 
+    /// How long a Reality connection may stay silent before the core probes it.
+    /// sing-box waits 5 minutes and Xray's listener never probes, so a NAT that
+    /// forgets idle flows sooner drops the connection and neither end learns of
+    /// it. 45 s is also what Chrome uses.
+    static let exitTCPKeepAlive = "45s"
+
     /// Product fake-IP pool, in eight /20 slots. One Core process allocates
     /// from one of them: `fakeIPSlot` picks it, `SingBoxFakeIPRotation` owns
     /// the order. A slot is the size of the whole pool before the split, so a
@@ -150,6 +156,7 @@ nonisolated extension ConfigPipeline {
                     "uuid": uuid, "tls": ["enabled": true, "server_name": sni,
                         "utls": ["enabled": true, "fingerprint": "chrome"],
                         "reality": ["enabled": true, "public_key": key, "short_id": shortID]],
+                    "tcp_keep_alive": exitTCPKeepAlive, "tcp_keep_alive_interval": exitTCPKeepAlive,
                 ]
                 if let flow = node.flow { outbound["flow"] = flow }
                 return outbound

@@ -632,6 +632,7 @@ impl CoreManager {
         {
             Ok(child_guard) => child_guard,
             Err(error) => {
+                crate::core::weak_host::restore_after_core_exit().await;
                 set_core_lifecycle_state(ServiceLifecycleState::Running);
                 return Err(error);
             }
@@ -663,6 +664,7 @@ impl CoreManager {
                     "failed to secure core IPC: {error:#}; failed to terminate spawned core: {kill_error:#}"
                 ));
             }
+            crate::core::weak_host::restore_after_core_exit().await;
             set_core_lifecycle_state(ServiceLifecycleState::Running);
             return Err(error);
         }
@@ -689,6 +691,7 @@ impl CoreManager {
                     "{record_error:#}; failed to terminate unrecorded core: {kill_error:#}"
                 ));
             }
+            crate::core::weak_host::restore_after_core_exit().await;
             set_core_lifecycle_state(ServiceLifecycleState::Running);
             return Err(record_error);
         }
@@ -790,6 +793,7 @@ impl CoreManager {
         }
 
         remove_core_runtime_record().await;
+        crate::core::weak_host::restore_after_core_exit().await;
         self.after_stop(core_ipc_path).await;
         set_core_lifecycle_state(ServiceLifecycleState::Running);
 
@@ -1114,6 +1118,7 @@ impl CoreManager {
             started_at_arc.store(0, Ordering::Relaxed);
             remove_core_runtime_record().await;
             if recovery_exhausted {
+                crate::core::weak_host::restore_after_core_exit().await;
                 set_core_lifecycle_state(ServiceLifecycleState::Fatal);
                 crate::core::windows_kill_switch::note_core_recovery_exhausted(arm_epoch).await;
             }
@@ -1236,6 +1241,7 @@ pub async fn run_with_logging(
     owner: &OwnerIdentity,
 ) -> Result<ChildGuard> {
     set_or_update_writer(writer_config).await?;
+    crate::core::weak_host::remember_before_core_spawn().await;
 
     #[cfg(windows)]
     let (child, core_job) = {

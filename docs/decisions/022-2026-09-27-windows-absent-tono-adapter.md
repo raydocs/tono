@@ -23,3 +23,6 @@
   still removes no adapter, but no longer refuses a not-present one, and the dialog no longer names
   Device Manager). That entry's status is unchanged.
 - Applied in: `fix/win-ghost-tono-adapter-20260927` (WIN-GATE-GHOST-TUN).
+- Amended 2026-12-25 (provisional, #1908): Server 2025 reports the leftover row as Down, not
+  NotPresent. A Down row with neither an IPv4 nor an IPv6 interface now also counts as not present;
+  any other answer still counts as present. The WFP lock is unchanged.

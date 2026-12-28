@@ -2635,30 +2635,40 @@ mod tests {
 
     /// WIN-GATE-GHOST-TUN: every Core stop is a hard kill, so its WinTUN device is left "Not
     /// present" while Windows keeps its interface row named `Tono`. Matching that name alone
-    /// refused every later manual install with 87. Only a row Windows reports as present (any
-    /// status but NotPresent) still refuses, and only an exact name match counts.
+    /// refused every later manual install with 87. Server 2025 reports that row as Down with no
+    /// IP interface instead (seen with alpha.12 and beta.6). An adapter that is only down still
+    /// refuses, and only an exact name match counts.
     #[test]
     fn update_manual_gate_ignores_a_not_present_tono_interface() {
         use windows_sys::Win32::NetworkManagement::Ndis::{
             IfOperStatusDown, IfOperStatusNotPresent, IfOperStatusUp,
         };
-        let row = |alias: &str, oper_status| security::TunnelRow {
+        let row = |alias: &str, oper_status, ip_bound| security::TunnelRow {
             alias: alias.into(),
             oper_status,
+            ip_bound,
             ..Default::default()
         };
-        let (present, not_present) =
-            security::split_tunnel_rows(vec![row("Tono", IfOperStatusNotPresent)], "Tono");
-        assert!(
-            present.is_empty(),
-            "a not-present Tono interface refused the install: {present:?}"
-        );
-        assert_eq!(not_present.len(), 1);
+        for removed in [
+            row("Tono", IfOperStatusNotPresent, false),
+            row("Tono", IfOperStatusDown, false),
+        ] {
+            let (present, not_present) = security::split_tunnel_rows(vec![removed], "Tono");
+            assert!(
+                present.is_empty(),
+                "a not-present Tono interface refused the install: {present:?}"
+            );
+            assert_eq!(not_present.len(), 1);
+        }
         let (present, _) = security::split_tunnel_rows(
-            vec![row("TONO", IfOperStatusDown), row("Tono 1", IfOperStatusUp)],
+            vec![
+                row("TONO", IfOperStatusDown, true),
+                row("Tono", IfOperStatusUp, false),
+                row("Tono 1", IfOperStatusUp, true),
+            ],
             "Tono",
         );
-        assert_eq!(present.len(), 1, "{present:?}");
+        assert_eq!(present.len(), 2, "{present:?}");
         assert_eq!(present[0].alias, "TONO");
     }
 

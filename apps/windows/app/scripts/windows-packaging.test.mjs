@@ -1102,7 +1102,7 @@ test('Windows release stops when a native preflight command fails', () => {
   )
   assert.match(serviceBlock, /\$env:TONO_CORE_SHA256 = \$coreSha256/)
   assert.match(serviceBlock, /\$env:TONO_SING_BOX_SHA256 = \$singBoxSha256/)
-  assert.match(serviceBlock, /4af4031d19e32f01f3c252dfab0bcfedc8bf650dbd8350fb44fb70d77233bea7/)
+  assert.match(serviceBlock, /a484ebee4dd0835ad6fab1b987f686774667a9532adf4ab586f07561be920125/)
   assert.match(serviceBlock, /GITHUB_ENV/)
   assert.match(serviceBlock, /core-sha256\.txt/)
   assert.match(serviceBlock, /tono-service\.exe/)
@@ -1184,10 +1184,10 @@ test('leftover Verge sidecar names are refused', () => {
   )
 })
 
-test('sing-box digest accepts only the pinned alpha.12 bytes', () => {
+test('sing-box digest accepts only the pinned beta.6 bytes', () => {
   assert.equal(validateSingBoxDigest(WINDOWS_SING_BOX_SHA256), null)
-  assert.match(validateSingBoxDigest('ab'.repeat(32)), /not the pinned alpha\.12/)
-  assert.match(validateSingBoxDigest(''), /not the pinned alpha\.12/)
+  assert.match(validateSingBoxDigest('ab'.repeat(32)), /not the pinned beta\.6/)
+  assert.match(validateSingBoxDigest(''), /not the pinned beta\.6/)
 })
 
 test('externalBin accepts only the stable sidecar and pinned sing-box', () => {
