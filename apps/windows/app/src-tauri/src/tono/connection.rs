@@ -68,7 +68,7 @@ use std::{error::Error as _, net::IpAddr, sync::Arc, time::Duration};
 use tono_logging::{Type, logging};
 use tono_service_protocol::{
     KillSwitchConfig, KillSwitchStatus, KillSwitchStatusMode, OwnerSessionProof, ProxyEndpoint,
-    ProxyProtocol, RuntimeBundle, ServiceLifecycleState, ServiceStatusSnapshot, StageRuntimeOutcome,
+    ProxyProtocol, RuntimeBundle, ServiceLifecycleState, ServiceStatusSnapshot,
 };
 use futures::{StreamExt as _, stream::FuturesUnordered};
 use tauri::AppHandle;
@@ -76,7 +76,7 @@ use tono_plugin_core::{MihomoExt as _, models::Protocol};
 use tokio_util::sync::CancellationToken;
 use tono_core::{
     EXIT_GROUP_NAME,
-    config::{self, RuntimePorts, build_owned_runtime_with_ports},
+    config::{self, RuntimePorts},
     connection::{ConnectStage, ReconnectBackoff},
     node::ValidatedNode,
 };

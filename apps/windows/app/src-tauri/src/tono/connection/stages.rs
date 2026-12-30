@@ -52,7 +52,7 @@ pub(super) struct Prefetched {
 ///  - F1: pinned bootstrap IPs merged with the live resolution — the WFP bootstrap permit
 ///    must not depend on the system resolver once blocking starts, and the app's own API
 ///    client is pinned to the same addresses (see `tono::bootstrap` / `tono::transport`).
-///  - The sing-box image proof, which only chooses the core for this start.
+///  - The sing-box image proof, which only admits this start.
 pub(super) async fn ready_service_and_prefetch(
     state: &TonoState,
     session_mode: crate::tono::state::DesktopSessionMode,
@@ -280,7 +280,6 @@ pub(super) async fn run_stages(
     };
     let prepared = prepare_owned_core(
         state,
-        active_runtime_resume.is_some(),
         nodes,
         &node.name,
         routing,
@@ -291,10 +290,6 @@ pub(super) async fn run_stages(
         owned_graph,
     )
     .await?;
-    {
-        let mut inner = state.lock().await;
-        inner.sing_box_core = prepared.sing_box;
-    }
     let bundle = RuntimeBundle {
         yaml: prepared.document,
         assets: Vec::new(),

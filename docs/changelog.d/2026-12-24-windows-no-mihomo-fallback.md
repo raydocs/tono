@@ -1,0 +1,16 @@
+## 2026-12-24 · Windows 去掉备用 Mihomo；核对 sing-box 1.15.0-beta.5
+- 归属：G1 Windows 客户端连接路径；所有者 2026-12-24 要求去掉备用 Mihomo（[决策 142](../decisions/142-2026-12-24-windows-no-mihomo-fallback.md)）。
+- 来源：基线 main `b92114044`；分支 `claude/project-thread-do8idm`；未合 main。
+- 缺陷修复：无。
+- 新增/优化：
+  - App 只启动 sing-box。镜像缺失或摘要不符时，在 StartClash 之前报「安装损坏，请重装」，不再改用 mihomo；`sing-box-core.json` 里的 mihomo 记录不再读取。
+  - 删除只有 mihomo 用的就地重载路径（PUT `/configs`、对应的暂存与激活事务及其测试）。sing-box 的 DIRECT 一直走进程替换，行为不变。
+- 工程与测试：README 两处过期描述改为 sing-box。
+- 验证：Linux 云端主机。`tono-core` 测试全过，clippy `-D warnings` 干净；App crate 对 Linux 与 `x86_64-pc-windows-gnu` 类型检查通过。App lib 测试（Linux，root）803 过、4 败：2 个只在 root 下失败，换普通用户即过；另 2 个中继测试在未改动的基线上同样失败。未跑：Windows 原生测试、service crate 测试、打包测试。
+- sing-box 1.15.0-beta.5 核对（只核对，未改任何版本针脚）：
+  - 按候选配方（Go 1.27.1、同样的 tags）三平台编译通过；Tono 编译器输出的 Stable、Three-tier、AI Home 配置，两个固定样本，以及 `clash_rules.py check` 的 31 条规则都通过。beta.6 的 linux 结果相同。
+  - 隔离网络里真实 TUN 下载 400 MB：beta.5 的 Reality 与 hy2（证书摘要固定）都通，错误的证书摘要被拒绝。
+  - Reality 对不同 Xray：alpha.12、alpha.13 能连 26.3.27，连不上 26.9.9 与 26.12.22；beta.5 三个都能连。三个客户端都连不上 26.7.28。
+  - Windows 升级的阻碍见 [WIN-SINGBOX-A13-WEAKHOST-RESTORE](../findings.d/WIN-SINGBOX-A13-WEAKHOST-RESTORE.md)。
+- 候选/发布：仅源码，无新候选。
+- 剩余限制：`tono-core.exe` 仍在安装包里，移除需要更新器、安装器和发布针脚一起迁移，并做真机升级测试。没有 Windows 真机验收，没有连过真实节点。

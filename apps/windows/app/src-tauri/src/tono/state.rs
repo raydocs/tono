@@ -305,8 +305,6 @@ pub struct TonoInner {
     /// adopted sign-in whose commit task waits for its session to be durable.
     pub session_marker: crate::tono::credentials::SessionMarker,
     pub installation_id: String,
-    /// The core this connect armed. DIRECT in-place reload is mihomo-only.
-    pub sing_box_core: bool,
     /// Captured connect-time routing contract, never a live preference read.
     pub session_mode: DesktopSessionMode,
     pub catalog_tracker: CatalogTracker,
@@ -922,7 +920,6 @@ impl TonoState {
                 sign_in_recovery: Default::default(),
                 session_marker: Default::default(),
                 installation_id,
-                sing_box_core: false,
                 session_mode: DesktopSessionMode::Stable,
                 catalog_tracker: CatalogTracker::new(),
                 catalog_dir,
